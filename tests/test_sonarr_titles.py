@@ -322,6 +322,136 @@ def test_the_key_is_never_logged(fake, clock, caplog):
     assert not any(KEY in r.getMessage() or (r.exc_text and KEY in r.exc_text) for r in caplog.records)
 
 
+# ── the rest of what Sonarr knows about the file ─────────────────────────────
+
+def test_the_record_carries_the_air_date_and_sonarrs_ids(fake, titles):
+    fake.episodes[26][0]["airDate"] = "2021-04-01"
+    record = titles.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13)
+    assert (record.series_id, record.file_id, record.episode_ids) == (26, 4276, (1,))
+    assert (record.season, record.episode) == (22, 13)
+    assert (record.title, record.air_date) == ("Trick-Rolled at the Moulin (1)", "2021-04-01")
+
+
+def test_a_double_episodes_record_has_both_ids_the_first_ones_first(fake, titles):
+    fake.episodes[26][1].update({"episodeFileId": 4276, "hasFile": True})
+    record = titles.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13)
+    assert record.episode_ids == (1, 2)
+
+
+@pytest.mark.parametrize("answer", [None, "", "soon", 20210401])
+def test_an_air_date_that_is_not_a_date_reads_as_none(fake, titles, answer):
+    fake.episodes[26][0]["airDate"] = answer
+    assert titles.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13).air_date == ""
+
+
+def test_an_episode_id_that_is_no_number_reads_as_none(fake, titles):
+    fake.episodes[26][0]["id"] = "one"
+    assert titles.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13).episode_ids == (0,)
+
+
+def test_an_answer_of_no_shape_sonarr_gives_is_no_record_and_does_not_raise(fake, titles):
+    """Whatever goes wrong inside the lookup, the caller gets None: it is asked from the middle of a look."""
+    def broken(*a, **k):
+        raise RuntimeError("not one of the failures the lookup expects")
+    titles._series_map = broken
+    try:
+        record = titles.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13)
+    except RuntimeError:
+        pytest.fail("the lookup raised")
+    assert record is None
+
+
+def test_there_is_no_record_when_sonarr_numbers_the_file_differently(fake, titles):
+    assert titles.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 14) is None
+
+
+def test_a_sonarr_that_is_down_gives_no_record_and_does_not_raise(fake, titles):
+    fake.fail = lambda path: FakeResponse(503)
+    assert titles.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13) is None
+
+
+# ── asking Sonarr for something else, and telling it to fetch ────────────────
+
+class Posted:
+    """What Sonarr was sent by POST, and what it answers."""
+
+    def __init__(self, answer=None):
+        self.answer = answer if answer is not None else FakeResponse(200, {"approved": True})
+        self.sent = []
+
+    def __call__(self, url, json=None, headers=None, timeout=None):
+        self.sent.append({"url": url, "body": json, "headers": dict(headers or {}), "timeout": timeout})
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def _posting(fake, clock, posted):
+    return SonarrTitles("http://sonarr:8989/", KEY, clock=clock, http_get=fake, http_post=posted)
+
+
+def test_a_get_of_any_path_gives_sonarrs_answer_and_keeps_its_own_timeout(clock):
+    asked = []
+
+    def answer(url, params=None, headers=None, timeout=None):
+        asked.append({"url": url, "params": params, "key": (headers or {}).get("X-Api-Key"), "timeout": timeout})
+        return FakeResponse(200, [{"guid": "abc"}])
+
+    client = SonarrTitles("http://sonarr:8989/", KEY, clock=clock, http_get=answer)
+    assert client.get("release", {"episodeId": 7}, timeout=180) == [{"guid": "abc"}]
+    assert asked == [{"url": "http://sonarr:8989/api/v3/release", "params": {"episodeId": 7},
+                      "key": KEY, "timeout": 180}]
+
+
+def test_a_post_sends_the_body_and_the_key_in_its_header(fake, clock):
+    posted = Posted()
+    client = _posting(fake, clock, posted)
+    assert client.post("release", {"guid": "abc", "indexerId": 4}, timeout=30) == {"approved": True}
+    assert posted.sent == [{"url": "http://sonarr:8989/api/v3/release",
+                            "body": {"guid": "abc", "indexerId": 4},
+                            "headers": {"X-Api-Key": KEY}, "timeout": 30}]
+
+
+def test_a_post_is_never_sent_without_a_timeout(fake, clock):
+    posted = Posted()
+    _posting(fake, clock, posted).post("release", {"guid": "abc"})
+    assert [sent["timeout"] for sent in posted.sent] == [sonarr.TIMEOUT_SECONDS]
+
+
+def test_created_is_an_answer_too(fake, clock):
+    """Sonarr answers a command it has taken with 201."""
+    posted = Posted(FakeResponse(201, {"id": 5}))
+    try:
+        answer = _posting(fake, clock, posted).post("command", {"name": "x"})
+    except sonarr.SonarrError:
+        pytest.fail("201 was taken for a refusal")
+    assert answer == {"id": 5}
+
+
+@pytest.mark.parametrize("status", [400, 401, 404, 500, 503])
+def test_a_post_sonarr_refuses_raises_with_the_status_alone(fake, clock, status):
+    posted = Posted(FakeResponse(status, {"message": "no"}))
+    with pytest.raises(sonarr.SonarrError) as refused:
+        _posting(fake, clock, posted).post("release", {"guid": "abc"})
+    assert refused.value.status == status and str(refused.value) == f"HTTP {status}"
+
+
+def test_a_post_that_cannot_be_sent_never_carries_the_request(fake, clock):
+    """An exception's text can hold the address and the key; only its kind is kept."""
+    posted = Posted(ConnectionError(f"http://sonarr:8989/api/v3/release?apikey={KEY}"))
+    with pytest.raises(sonarr.SonarrError) as failed:
+        _posting(fake, clock, posted).post("release", {"guid": "abc"})
+    assert str(failed.value) == "ConnectionError"
+    assert failed.value.__cause__ is None and failed.value.__suppress_context__
+
+
+def test_a_post_answered_with_something_that_is_not_json_raises(fake, clock):
+    posted = Posted(FakeResponse(200, broken=True))
+    with pytest.raises(sonarr.SonarrError) as failed:
+        _posting(fake, clock, posted).post("release", {"guid": "abc"})
+    assert "not JSON" in str(failed.value)
+
+
 # ── the shared client and the matcher ────────────────────────────────────────
 
 @pytest.fixture
@@ -331,6 +461,43 @@ def shared(monkeypatch, fake):
     monkeypatch.setenv("SONARR_API_KEY", KEY)
     monkeypatch.setattr(sonarr.requests, "get", fake, raising=False)
     yield fake
+    sonarr.reset()
+
+
+def test_the_shared_client_is_the_one_the_lookups_use(shared):
+    client = sonarr.shared_client()
+    assert isinstance(client, SonarrTitles)
+    assert sonarr.shared_client() is client
+    # What it has learned serves the lookups: one round of requests, not two.
+    assert client.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13).episode_ids == (1,)
+    assert sonarr.episode_title(f"{SVU}/Season 22/{S22E13}", 22, 13) == "Trick-Rolled at the Moulin (1)"
+    assert shared.calls == ["series", "episodefile", "episode"]
+
+
+def test_there_is_no_shared_client_without_both_settings(monkeypatch):
+    sonarr.reset()
+    monkeypatch.delenv("SONARR_URL", raising=False)
+    monkeypatch.setenv("SONARR_API_KEY", KEY)
+    assert sonarr.shared_client() is None
+    sonarr.reset()
+
+
+def test_the_record_and_the_air_date_are_asked_through_the_shared_client(shared):
+    shared.episodes[26][0]["airDate"] = "2021-04-01"
+    record = sonarr.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13)
+    assert record is not None and record.episode_ids == (1,)
+    assert sonarr.episode_air_date(f"{SVU}/Season 22/{S22E13}", 22, 13) == "2021-04-01"
+    assert sonarr.episode_air_date(f"{SVU}/Season 22/{S22E13}", 22, 14) == ""
+
+
+def test_no_record_and_no_air_date_when_sonarr_is_not_set_up(monkeypatch, fake):
+    sonarr.reset()
+    monkeypatch.setattr(sonarr.requests, "get", fake, raising=False)
+    monkeypatch.delenv("SONARR_URL", raising=False)
+    monkeypatch.delenv("SONARR_API_KEY", raising=False)
+    assert sonarr.episode_record(f"{SVU}/Season 22/{S22E13}", 22, 13) is None
+    assert sonarr.episode_air_date(f"{SVU}/Season 22/{S22E13}", 22, 13) == ""
+    assert fake.calls == []
     sonarr.reset()
 
 
@@ -419,7 +586,7 @@ def test_s22e13_without_sonarr_is_refused_as_before(monkeypatch, tmp_path):
     assert first["episode_title"] is None and first["title_corroborated"] is False
 
 
-def test_a_title_from_the_hook_is_never_asked_of_sonarr(monkeypatch, tmp_path, shared):
+def _hook_look(monkeypatch, tmp_path, **said_by_the_hook):
     config = Config(email="e", password="p", cache_dir=tmp_path / "cache")
     video = tmp_path / "Law & Order - Special Victims Unit" / "Season 22" / S22E13
     video.parent.mkdir(parents=True)
@@ -433,8 +600,20 @@ def test_a_title_from_the_hook_is_never_asked_of_sonarr(monkeypatch, tmp_path, s
     monkeypatch.setattr(workflow, "foreign_only_audio", lambda p: None)
     monkeypatch.setattr(workflow, "load_extra_sources", lambda: [])
     process_episode(NoShow(), config, video, "Law & Order: Special Victims Unit", 22, 13,
-                    episode_title="Trick-Rolled at the Moulin (1)")
+                    **said_by_the_hook)
+
+
+def test_what_the_hook_said_is_never_asked_of_sonarr(monkeypatch, tmp_path, shared):
+    """The hook sends the title and the day the episode aired; nothing is left to ask."""
+    _hook_look(monkeypatch, tmp_path, episode_title="Trick-Rolled at the Moulin (1)",
+               air_date="2021-04-01")
     assert shared.calls == []
+
+
+def test_an_air_date_the_hook_did_not_send_is_asked_of_sonarr(monkeypatch, tmp_path, shared):
+    """A hook script from before the air date travelled sends the title alone."""
+    _hook_look(monkeypatch, tmp_path, episode_title="Trick-Rolled at the Moulin (1)")
+    assert shared.calls == ["series", "episodefile", "episode"]
 
 
 def test_sonarrs_title_comes_before_the_nfo(monkeypatch, tmp_path, shared, caplog):

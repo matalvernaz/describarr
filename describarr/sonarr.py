@@ -20,6 +20,10 @@ as before. A file Sonarr numbers differently from the search (a release one
 episode behind TVDB, a special or an absolute-numbered episode Sonarr files
 under other numbers) therefore gets no title from here.
 
+The same lookup gives the day the episode aired and Sonarr's own ids for it
+(:meth:`SonarrTitles.episode_record`), which the search for a season the
+catalogue numbers differently and the request for a described copy use.
+
 A failure is remembered at the scope it happened (the series list for every
 lookup, one series' files for that series), so a dead Sonarr costs one slow
 call per cooldown, not one per episode. The API key travels only in the
@@ -73,8 +77,23 @@ class _SeriesFiles:
     fetched_at: float
     # basename (casefold) -> [(path inside the series, casefold parts), file id]
     by_name: dict[str, list[tuple[tuple[str, ...], int]]]
-    # file id -> [(season, number, title)]
-    by_file: dict[int, list[tuple[int, int, str]]]
+    # file id -> [(season, number, title, air date, episode id)]
+    by_file: dict[int, list[tuple[int, int, str, str, int]]]
+
+
+@dataclass(frozen=True)
+class EpisodeRecord:
+    """What Sonarr holds about the episode a library file is."""
+
+    series_id: int
+    file_id: int
+    #: Sonarr's id for every episode the file holds, the first one's first.
+    episode_ids: tuple[int, ...]
+    season: int
+    episode: int
+    title: str
+    #: The day it aired, "YYYY-MM-DD", or "" when Sonarr has none.
+    air_date: str
 
 
 class SonarrTitles:
@@ -86,11 +105,13 @@ class SonarrTitles:
         api_key: str,
         clock: Callable[[], float] = time.monotonic,
         http_get: Optional[Callable] = None,
+        http_post: Optional[Callable] = None,
     ) -> None:
         self._url = url.rstrip("/")
         self._key = api_key
         self._clock = clock
         self._http_get = http_get
+        self._http_post = http_post
         # Guards the caches only; no request is ever made while holding it, so
         # a slow Sonarr cannot stall another thread's lookup.
         self._lock = threading.Lock()
@@ -109,18 +130,31 @@ class SonarrTitles:
                            Path(str(video_path)).name, type(exc).__name__)
             return ""
 
+    def episode_record(self, video_path: str | Path, season: int, episode: int) -> Optional[EpisodeRecord]:
+        """Sonarr's record of the episode *video_path* holds, or None. Never raises."""
+        try:
+            return self._episode_record(Path(str(video_path)), season, episode)
+        except Exception as exc:
+            logger.warning("Sonarr lookup for %s failed (%s).",
+                           Path(str(video_path)).name, type(exc).__name__)
+            return None
+
     # -- the lookup -----------------------------------------------------------
 
     def _episode_title(self, video: Path, season: int, episode: int) -> str:
+        record = self._episode_record(video, season, episode)
+        return record.title if record is not None else ""
+
+    def _episode_record(self, video: Path, season: int, episode: int) -> Optional[EpisodeRecord]:
         series_map = self._series_map()
         if not series_map:
-            return ""
+            return None
         series_id, inside = self._series_holding(series_map, video)
         if series_id is None:
-            return ""
+            return None
         files = self._series_files(series_id)
         if files is None:
-            return ""
+            return None
         name = video.name.casefold()
         candidates = files.by_name.get(name, [])
         if not candidates and self._may_refresh(series_id):
@@ -128,31 +162,35 @@ class SonarrTitles:
             # number Sonarr disagrees with would read the same the next time.
             files = self._series_files(series_id, force=True)
             if files is None:
-                return ""
+                return None
             candidates = files.by_name.get(name, [])
         if not candidates:
-            return ""
+            return None
         if len(candidates) > 1:
             narrowed = [file_id for rel, file_id in candidates if rel == inside]
             if len(narrowed) != 1:
                 logger.info("Sonarr lists %d files named %s in that series; not guessing which.",
                             len(candidates), video.name)
-                return ""
+                return None
             file_id = narrowed[0]
         else:
             file_id = candidates[0][1]
         episodes = sorted(files.by_file.get(file_id, []))
         if not episodes:
-            return ""
-        first_season, first_number, title = episodes[0]
+            return None
+        first_season, first_number, title, air_date, _ = episodes[0]
         if (first_season, first_number) != (season, episode):
             logger.info(
                 "Sonarr maps %s to S%02dE%02d, but it is being searched as S%02dE%02d; "
                 "not using Sonarr's title.",
                 video.name, first_season, first_number, season, episode,
             )
-            return ""
-        return title.strip()
+            return None
+        return EpisodeRecord(
+            series_id=series_id, file_id=file_id,
+            episode_ids=tuple(episode_id for *_, episode_id in episodes),
+            season=first_season, episode=first_number, title=title.strip(), air_date=air_date,
+        )
 
     def _series_holding(self, series_map: dict[str, list[int]],
                         video: Path) -> tuple[Optional[int], tuple[str, ...]]:
@@ -227,13 +265,17 @@ class SonarrTitles:
                 if inside and isinstance(record.get("id"), int):
                     by_name.setdefault(inside[-1].casefold(), []).append(
                         (tuple(p.casefold() for p in inside), record["id"]))
-            by_file: dict[int, list[tuple[int, int, str]]] = {}
+            by_file: dict[int, list[tuple[int, int, str, str, int]]] = {}
             for record in self._get("episode", {"seriesId": series_id}):
                 file_id = record.get("episodeFileId")
                 season, number = record.get("seasonNumber"), record.get("episodeNumber")
                 if isinstance(file_id, int) and file_id and isinstance(season, int) \
                         and isinstance(number, int):
-                    by_file.setdefault(file_id, []).append((season, number, str(record.get("title") or "")))
+                    episode_id = record.get("id") if isinstance(record.get("id"), int) else 0
+                    by_file.setdefault(file_id, []).append((
+                        season, number, str(record.get("title") or ""),
+                        _air_date(record.get("airDate")), episode_id,
+                    ))
         except (SonarrError, AttributeError, TypeError, KeyError) as exc:
             with self._lock:
                 self._files_down_until[series_id] = now + FAILURE_COOLDOWN_SECONDS
@@ -248,22 +290,51 @@ class SonarrTitles:
             self._files[series_id] = entry
         return entry
 
-    def _get(self, path: str, params: Optional[dict] = None):
+    def get(self, path: str, params: Optional[dict] = None, timeout: float = TIMEOUT_SECONDS):
+        """Sonarr's answer to a GET of ``/api/v3/<path>``; :class:`SonarrError` when there is none."""
+        return self._get(path, params, timeout)
+
+    def post(self, path: str, body: dict, timeout: float = TIMEOUT_SECONDS):
+        """Sonarr's answer to a POST of *body* to ``/api/v3/<path>``; :class:`SonarrError` when there is none."""
+        http_post = self._http_post or requests.post
+        try:
+            response = http_post(
+                f"{self._url}/api/v3/{path}", json=body,
+                headers={"X-Api-Key": self._key}, timeout=timeout,
+            )
+        except Exception as exc:
+            raise SonarrError(type(exc).__name__) from None
+        return self._answer(response)
+
+    def _get(self, path: str, params: Optional[dict] = None, timeout: float = TIMEOUT_SECONDS):
         http_get = self._http_get or requests.get
         try:
             response = http_get(
                 f"{self._url}/api/v3/{path}", params=params,
-                headers={"X-Api-Key": self._key}, timeout=TIMEOUT_SECONDS,
+                headers={"X-Api-Key": self._key}, timeout=timeout,
             )
         except Exception as exc:
             # The exception's text can carry the request; only its kind is kept.
             raise SonarrError(type(exc).__name__) from None
-        if response.status_code != 200:
+        return self._answer(response)
+
+    @staticmethod
+    def _answer(response):
+        if response.status_code not in (200, 201):
             raise SonarrError("HTTP", response.status_code)
         try:
             return response.json()
         except ValueError:
             raise SonarrError("a reply that is not JSON") from None
+
+
+_AIR_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _air_date(value) -> str:
+    """Sonarr's air date as "YYYY-MM-DD", or "" for anything that is not one."""
+    found = _AIR_DATE_RE.match(value) if isinstance(value, str) else None
+    return found.group(0) if found else ""
 
 
 def _describe(exc: Exception) -> str:
@@ -284,6 +355,23 @@ def episode_title(video_path: str | Path, season: int, episode: int) -> str:
     SONARR_API_KEY are not both set, in which case nothing is asked)."""
     client = _client()
     return client.episode_title(video_path, season, episode) if client is not None else ""
+
+
+def episode_record(video_path: str | Path, season: int, episode: int) -> Optional[EpisodeRecord]:
+    """Sonarr's record of this file's episode, or None (also when Sonarr is not set up)."""
+    client = _client()
+    return client.episode_record(video_path, season, episode) if client is not None else None
+
+
+def episode_air_date(video_path: str | Path, season: int, episode: int) -> str:
+    """The day this file's episode aired, "YYYY-MM-DD", or "" when Sonarr cannot say."""
+    record = episode_record(video_path, season, episode)
+    return record.air_date if record is not None else ""
+
+
+def shared_client() -> Optional[SonarrTitles]:
+    """The client the lookups above share, or None when SONARR_URL and SONARR_API_KEY are not both set."""
+    return _client()
 
 
 def _client() -> Optional[SonarrTitles]:
