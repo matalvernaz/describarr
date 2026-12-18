@@ -200,9 +200,13 @@ def run(
     output_dir: Path,
     alignment_dir: Path,
     stretch_audio: bool = True,
+    ad_default: bool = True,
 ) -> Optional[AlignResult]:
     """
     Run describealaign on *video_path* + *audio_path*.
+
+    *ad_default* False keeps the video's own audio as the default track and
+    adds the description as an extra one (``Config.ad_default``).
 
     The combined output is written into a fresh subdirectory
     ``output_dir/run-<uuid>`` and validated before being returned, so a
@@ -252,6 +256,8 @@ def run(
     aligned_english = _aligned_english(tracks, audio_stream or 0)
     if stretch_audio:
         cmd.append("--stretch_audio")
+    if not ad_default:
+        cmd.append("--keep_original_default")
     timeout = _engine_timeout(_container_duration(probe) if probe is not None else None)
 
     logger.info("Running describealaign: %s", " ".join(cmd))
@@ -312,7 +318,8 @@ def run(
         _cleanup_run_dir(run_output_dir)
         return AlignResult(None, None, EngineFailure("describealign produced no output file"))
 
-    if not _validate_media_output(video_path, output):
+    if not _validate_media_output(video_path, output, ad_default=ad_default,
+                                  reference_stream=audio_stream or 0):
         # The output is structurally broken — refuse to publish it.
         _cleanup_run_dir(run_output_dir)
         return AlignResult(None, None, EngineFailure(OUTPUT_VALIDATION_FAILED))
@@ -1172,13 +1179,17 @@ def _has_expected_ad_language(probe: dict, output: Path) -> bool:
     return True
 
 
-def _has_expected_audio_disposition(probe: dict) -> bool:
-    """Verify the AD track ended up as the default audio with the
-    visual_impaired flag and no original-audio track was left as default.
+def _has_expected_audio_disposition(probe: dict, ad_default: bool = True,
+                                    reference_stream: int = 0) -> bool:
+    """Verify the AD track carries the visual_impaired flag and exactly the
+    track that should play first is the default.
 
     describealaign sets ``disposition:a:0=default+visual_impaired`` for the
     AD it just muxed in, and ``disposition:a:N=0`` for every original audio
-    track. A future ffmpeg-python option-ordering quirk or a manually-
+    track. With ``--keep_original_default`` (*ad_default* False) it sets
+    ``visual_impaired`` alone on the AD and ``default`` on the original it
+    aligned against, which is output audio stream *reference_stream* + 1.
+    A future ffmpeg-python option-ordering quirk or a manually-
     intervened mux could break that contract and produce a file that
     auto-plays the wrong track on Apple TV / webOS / Jellyfin clients —
     structurally valid, semantically wrong. Reject those before publish.
@@ -1196,23 +1207,41 @@ def _has_expected_audio_disposition(probe: dict) -> bool:
             "contract violated. disposition=%r", disp,
         )
         return False
-    if not disp.get("default"):
-        logger.error(
-            "Output a:0 is not default — players will not auto-play the AD. "
-            "disposition=%r", disp,
-        )
-        return False
-
-    # No other audio stream may carry the default flag. If one does, the
-    # file has two "default" audio streams and player behaviour is undefined
-    # (often: the lower-index one wins, which is the AD here, so it works
-    # by accident — but we refuse to rely on that).
-    for i, s in enumerate(audio_streams[1:], start=1):
-        s_disp = s.get("disposition", {}) or {}
-        if s_disp.get("default"):
+    # Which output audio stream should be the default. The AD, unless the
+    # original is kept as the default and there is one: a video with no sound
+    # of its own still gets the AD as its default.
+    if ad_default or len(audio_streams) == 1:
+        expected_default = 0
+    else:
+        expected_default = reference_stream + 1
+        if expected_default >= len(audio_streams):
             logger.error(
-                "Output a:%d unexpectedly has default disposition; only the "
-                "AD track (a:0) should. disposition=%r", i, s_disp,
+                "Output has %d audio streams, so the original aligned against "
+                "(source audio %d) is missing.", len(audio_streams), reference_stream,
+            )
+            return False
+
+    # Exactly one audio stream may carry the default flag. If two do, player
+    # behaviour is undefined (often: the lower-index one wins, which is the
+    # AD here, so it works by accident — but we refuse to rely on that).
+    for i, s in enumerate(audio_streams):
+        s_disp = s.get("disposition", {}) or {}
+        if i == expected_default and not s_disp.get("default"):
+            if i == 0:
+                logger.error(
+                    "Output a:0 is not default — players will not auto-play the AD. "
+                    "disposition=%r", s_disp,
+                )
+            else:
+                logger.error(
+                    "Output a:%d, the original audio, is not default — players will "
+                    "start on the AD. disposition=%r", i, s_disp,
+                )
+            return False
+        if i != expected_default and s_disp.get("default"):
+            logger.error(
+                "Output a:%d unexpectedly has default disposition; only a:%d "
+                "should. disposition=%r", i, expected_default, s_disp,
             )
             return False
 
@@ -1526,7 +1555,8 @@ def _description_shortfall(
     return source_ends - description_ends, description_ends, source_ends
 
 
-def _validate_media_output(source: Path, output: Path) -> bool:
+def _validate_media_output(source: Path, output: Path, ad_default: bool = True,
+                           reference_stream: int = 0) -> bool:
     """
     Validate that *output* is structurally sound enough to overwrite *source*.
 
@@ -1537,7 +1567,8 @@ def _validate_media_output(source: Path, output: Path) -> bool:
       1. ffprobe both files cleanly.
       2. Output has a real video stream with matching codec/width/height.
       3. Output has at least source's audio stream count + 1 (the AD track),
-         flagged default + visual impaired and labelled English.
+         flagged visual impaired, labelled English, and the default unless
+         *ad_default* is False, when the original at *reference_stream* is.
       4. Output container duration is within tolerance of source.
       5. Output video packet count is within tolerance of source — both a
          relative ratio (≥95%) AND an absolute floor (lose no more than ~10 s
@@ -1588,12 +1619,13 @@ def _validate_media_output(source: Path, output: Path) -> bool:
         return False
 
     # describealaign mux contract: output a:0 is the AD track with
-    # `default+visual_impaired` disposition, every other audio is non-default.
+    # `default+visual_impaired` disposition, every other audio is non-default
+    # (or, with ad_default False, the original aligned against is the default).
     # If that contract is broken (e.g. ffmpeg-python option-ordering shift
     # demoted the AD track or left the source's default disposition intact),
     # Apple TV / Jellyfin clients will auto-play the wrong track even though
     # the file is structurally valid. Refuse to publish in that case.
-    if not _has_expected_audio_disposition(out_probe):
+    if not _has_expected_audio_disposition(out_probe, ad_default, reference_stream):
         return False
 
     # And it must say what language it is in; see _has_expected_ad_language.

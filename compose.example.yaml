@@ -6,6 +6,10 @@ services:
       - AUDIOVAULT_EMAIL=${AUDIOVAULT_EMAIL}
       - AUDIOVAULT_PASSWORD=${AUDIOVAULT_PASSWORD}
       - DESCRIBARR_MIN_SCORE=${DESCRIBARR_MIN_SCORE:-65}
+      # Which audio track a described file plays first: the description
+      # (true) or the programme's own sound, with the description as an extra
+      # track to pick (false), for a library shared with sighted viewers.
+      - DESCRIBARR_AD_DEFAULT=${DESCRIBARR_AD_DEFAULT:-true}
       # How long a "no source carries this" result is believed before
       # describarr searches for it again. 0 = always re-search.
       - DESCRIBARR_NOMATCH_TTL_DAYS=${DESCRIBARR_NOMATCH_TTL_DAYS:-30}
