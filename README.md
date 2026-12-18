@@ -195,6 +195,12 @@ AudioVault distributes movie audio descriptions as individual MP3 files. describ
 
 Downloaded season ZIPs are stored in `~/.cache/describarr/shows/<series>/` (or the Docker container's cache) and are never re-downloaded for the same season.
 
+### Which track plays first
+
+A described file keeps every audio track it had and gains one more, first in the file: the description, titled `AD` and flagged for the visually impaired. By default it is also the default track, so a player starts on it without being asked.
+
+If the library is shared with sighted viewers, set `DESCRIBARR_AD_DEFAULT=false`. The programme's own sound then stays the default track (the one the description was aligned against, which is the English original in a release that puts a dub first), and the description becomes an extra track to pick in the player. Jellyfin ignores the visually impaired flag, and when two tracks share a language it plays the default one, so with the setting off nobody gets the description without picking it unless their player looks for it by name. The setting applies to files described from then on; it does not rewrite files already described.
+
 ---
 
 ## Episodes that arrive before their description

@@ -126,7 +126,7 @@ def test_the_run_records_whether_it_aligned_english(monkeypatch, tmp_path):
     monkeypatch.setattr(aligner, "_conform_pal_audio", lambda v, a, d: a)
     monkeypatch.setattr(aligner, "_find_output", lambda video_path, run_dir, min_mtime=0.0: run_dir / "ad_v.mkv")
     monkeypatch.setattr(aligner, "_find_report", lambda *a, **k: None)
-    monkeypatch.setattr(aligner, "_validate_media_output", lambda source, output: True)
+    monkeypatch.setattr(aligner, "_validate_media_output", lambda source, output, **k: True)
     result = aligner.run(video, audio, out, tmp_path / "align", stretch_audio=True)
     assert result is not None and result.aligned_english is True
 

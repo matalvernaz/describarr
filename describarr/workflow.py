@@ -1966,7 +1966,8 @@ def _align_with_room(
     retries = 0
     while True:
         oom_before = oom_kills()
-        result = align(video_path, audio_path, tmp_output_dir, alignment_dir, config.stretch_audio)
+        result = align(video_path, audio_path, tmp_output_dir, alignment_dir, config.stretch_audio,
+                       ad_default=config.ad_default)
         if result is not None and result.output is not None:
             return result, None
         returncode = result.returncode if result is not None else None

@@ -76,6 +76,13 @@ class Config:
         default_factory=lambda: Path.home() / ".cache" / "describarr"
     )
     stretch_audio: bool = True
+    # Which audio track a published file plays first. True: the description,
+    # so a player that goes by the default flag starts with it. False: the
+    # programme's own sound stays the default and the description is an extra
+    # track, still titled AD and flagged for the visually impaired, for a
+    # library shared with sighted viewers (issue #37). Jellyfin ignores the
+    # visually impaired flag, so the default flag is what decides there.
+    ad_default: bool = True
     # When stretch_audio is False, describealaign rewrites video PTS/DTS via
     # an ffmpeg setts bitstream filter. The output is structurally valid but
     # can break HRD buffering on hardware decoders (Apple TV, webOS, …).
@@ -154,6 +161,7 @@ class Config:
         cache_dir = cache_dir_from_env()
 
         stretch_audio = _parse_bool("DESCRIBARR_STRETCH_AUDIO", default=True)
+        ad_default = _parse_bool("DESCRIBARR_AD_DEFAULT", default=True)
         allow_video_retime = _parse_bool("DESCRIBARR_ALLOW_VIDEO_RETIME", default=False)
 
         backup_originals = _parse_bool("DESCRIBARR_BACKUP_ORIGINALS", default=True)
@@ -222,6 +230,7 @@ class Config:
             min_score=min_score,
             cache_dir=cache_dir,
             stretch_audio=stretch_audio,
+            ad_default=ad_default,
             allow_video_retime=allow_video_retime,
             backup_originals=backup_originals,
             backup_dir=backup_dir,
