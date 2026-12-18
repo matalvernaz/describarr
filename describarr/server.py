@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
-from . import host_memory, notify
+from . import described_releases, host_memory, notify, recheck
 from .audiovault import AudioVaultClient, DailyLimitReached, DownloadLimiter, LoginError
 from .config import Config
 from .decision_log import DecisionLog
@@ -33,6 +33,8 @@ from .nomatch_cache import NoMatchCache
 from .outcome_log import OutcomeLog, key as outcome_key
 from .pending_queue import PendingQueue
 from .retry_queue import RetryQueue
+from .sonarr import shared_client as sonarr_client
+from .watch_list import WatchList
 from .workflow import ALREADY_DESCRIBED, DamagedSource, Refusal, drain_retry_queue, process_episode, process_movie, prune_alignment_artifacts, prune_completed_seasons, prune_output_scratch, prune_registered_backups, _safe_dirname, _atomic_write_json, _MAX_DRAIN_PASSES
 from .aligner import EngineFailure, engine_version, source_has_ad_track
 
@@ -318,6 +320,7 @@ def serve(port: int = 8686) -> None:
     threading.Thread(target=_midnight_drain_loop, daemon=True).start()
     threading.Thread(target=_worker_loop, daemon=True).start()
     threading.Thread(target=_held_notifications_loop, daemon=True).start()
+    threading.Thread(target=_described_copies_loop, daemon=True).start()
     server.serve_forever()
 
 
@@ -342,9 +345,73 @@ def _held_notifications_loop() -> None:
             logger.exception("Sending held notifications failed; trying again shortly.")
 
 
+# How often Sonarr is asked for described copies of waiting episodes. A round
+# asks about a few episodes at most (see `described_releases`), so this is also
+# what spreads a long list's searches out.
+_DESCRIBED_COPIES_SECONDS = 600
+
+
+def _described_copies_loop() -> None:
+    """Background thread: ask Sonarr for a copy that carries its own description
+    of each recently aired episode still waiting for one.
+
+    Not the worker's job: a round is a few requests to Sonarr and must not wait
+    behind an alignment, and it never runs the engine."""
+    while True:
+        time.sleep(_DESCRIBED_COPIES_SECONDS)
+        try:
+            config = Config.from_env()
+        except ValueError:
+            continue  # the worker says why, once a minute
+        try:
+            _ask_for_described_copies(config)
+        except Exception:
+            logger.exception("Asking Sonarr for described copies failed; trying again later.")
+
+
+def _ask_for_described_copies(config: Config, now: Optional[float] = None) -> int:
+    """One round of asking Sonarr; how many episodes it was asked about.
+
+    Nothing is asked unless the custom format that marks described releases is
+    named (DESCRIBARR_DESCRIBED_FORMAT), the watch list is on and Sonarr is set up."""
+    if not config.described_format or config.watch_days <= 0:
+        return 0
+    client = sonarr_client()
+    if client is None:
+        return 0
+    return described_releases.round_of_asking(
+        _watch_list(config), client, config.described_format, source_has_ad_track,
+        _tell_copy_overdue, time.time() if now is None else now,
+    )
+
+
+def _tell_copy_overdue(waiting: dict, copy: dict) -> None:
+    """Tell the operator that a described copy Sonarr was asked for has not arrived."""
+    label = _waiting_label(waiting)
+    logger.warning("%s: the described copy asked of Sonarr has not replaced the file: %s",
+                   label, copy.get("title", ""))
+    notify.send(
+        f"describarr: {label}",
+        "Sonarr was asked a day ago for a copy with its own audio description, and the "
+        f"file in the library is still the plain one. The copy is {copy.get('title') or 'unnamed'}. "
+        "It may be stuck in Sonarr's queue.",
+    )
+
+
+def _watch_list(config: Config) -> WatchList:
+    """The files still waiting for a description (see `watch_list`)."""
+    return WatchList.in_cache(config.cache_dir, config.watch_days)
+
+
+def _waiting_label(waiting: dict) -> str:
+    """ "Heartland S20E08" for a watch list entry."""
+    episodes = "".join(f"E{int(number):02d}" for number in waiting.get("episodes") or [])
+    return f"{waiting.get('title', '?')} S{int(waiting.get('season') or 0):02d}{episodes}"
+
+
 def _midnight_drain_loop() -> None:
-    """Background thread: at 00:05 each day prune old artifacts and enqueue
-    a retry-queue drain for the worker."""
+    """Background thread: at 00:05 each day prune old artifacts, enqueue a
+    retry-queue drain for the worker, and then the watch list's daily pass."""
     while True:
         now = datetime.now()
         next_run = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
@@ -388,6 +455,9 @@ def _midnight_drain_loop() -> None:
 
         if _get_retry_queue(config).load():
             _get_pending_queue(config).push({"type": "drain"})
+        # After the drain, which has first call on the new day's downloads.
+        if config.watch_days > 0:
+            _get_pending_queue(config).push({"type": "recheck"})
 
 
 def _worker_loop() -> None:
@@ -437,6 +507,8 @@ def _process_item(item: dict, config: Config, pending: PendingQueue) -> None:
         "retry_movie": _worker_handle_retry_movie,
         "retry_dir": _worker_handle_retry_dir,
         "drain": _worker_handle_drain,
+        "recheck": _worker_handle_recheck,
+        "recheck_episode": _worker_handle_recheck_episode,
     }
     handler = handlers.get(item_type)
     if handler is None:
@@ -564,6 +636,8 @@ class _HookHandler(BaseHTTPRequestHandler):
             self._handle_pending_get()
         elif path == "/outcome":
             self._handle_outcome(params)
+        elif path == "/watching":
+            self._handle_watching()
         elif path == "/retry":
             if not self._authorized():
                 return
@@ -604,6 +678,10 @@ class _HookHandler(BaseHTTPRequestHandler):
             if not self._authorized():
                 return
             self._handle_drain()
+        elif parsed.path == "/recheck":
+            if not self._authorized():
+                return
+            self._handle_recheck()
         else:
             self._respond(404, "Not found.")
 
@@ -655,6 +733,8 @@ class _HookHandler(BaseHTTPRequestHandler):
             "remaining": max(0, limit - count),
             "retry_queue": queued,
             "pending_queue": pending,
+            # Files that had no description when they arrived and are looked for again.
+            "watching": len(_watch_list(config).entries()),
             "next_drain": next_drain.strftime("%Y-%m-%dT%H:%M:%S"),
             "current_job": _current_job,
             # Set while the current job waits for the server to free memory
@@ -683,6 +763,28 @@ class _HookHandler(BaseHTTPRequestHandler):
             self._respond(500, str(exc))
             return
         self._respond_json(200, _outcome_for(config, path_str))
+
+    def _handle_watching(self) -> None:
+        """The files still waiting for a description. Read-only, like /status."""
+        try:
+            config = Config.from_env()
+        except ValueError as exc:
+            self._respond(500, str(exc))
+            return
+        self._respond_json(200, [_waiting_as_read(waiting) for waiting in _watch_list(config).entries()])
+
+    def _handle_recheck(self) -> None:
+        """Run the watch list's daily pass now instead of at 00:05."""
+        try:
+            config = Config.from_env()
+        except ValueError as exc:
+            self._respond(500, str(exc))
+            return
+        if config.watch_days <= 0:
+            self._respond(200, "The watch list is switched off (DESCRIBARR_WATCH_DAYS=0).")
+            return
+        _get_pending_queue(config).push({"type": "recheck"})
+        self._respond(202, "Accepted. The background worker will look over the watch list.")
 
     def _handle_queue_get(self) -> None:
         try:
@@ -1047,6 +1149,9 @@ def _sonarr(config: Config, env: dict[str, str]) -> dict | None:
     # Sonarr joins a multi-episode file's titles with "|"; the first belongs
     # to the primary episode, the one whose donor is aligned.
     episode_title = env.get("sonarr_episodefile_episodetitles", "").split("|")[0].strip()
+    # And its air dates with ","; an older hook script sends none, and the
+    # lookup then asks Sonarr.
+    air_date = re.split(r"[,|]", env.get("sonarr_episodefile_episodeairdates", ""))[0].strip()
 
     if not series_title or not file_path_str:
         logger.error("Missing required Sonarr fields.")
@@ -1092,6 +1197,7 @@ def _sonarr(config: Config, env: dict[str, str]) -> dict | None:
                 extra_episodes=extra_episodes,
                 series_year=series_year,
                 episode_title=episode_title,
+                air_date=air_date,
             )
     except DailyLimitReached:
         # ONE retry item carries the full episode list so the drain runs ONE
@@ -1111,6 +1217,9 @@ def _sonarr(config: Config, env: dict[str, str]) -> dict | None:
         "reason": reason,
         "path": str(video_path),
         "group": show_group(series_title),
+        # An import is a file nobody has heard about yet: one that carries its
+        # own description is news to everyone, as a description added here is.
+        "arrived": True,
     }
 
 
@@ -1160,7 +1269,7 @@ def _episode_outcome(described: bool, reason: Optional[str]) -> str:
 
 def _queued_path(item: dict) -> str:
     """The file a pending item is for, whichever way it was queued."""
-    if item.get("type") in ("retry_movie", "retry_episode"):
+    if item.get("type") in ("retry_movie", "retry_episode", "recheck_episode"):
         return item.get("path", "")
     env = item.get("env") or {}
     return env.get("radarr_moviefile_path") or env.get("sonarr_episodefile_path") or ""
@@ -1217,7 +1326,19 @@ _OUTCOME_MESSAGES = {
     "no_match": "No audio description found.",
     "queued": "Description queued (AudioVault daily limit reached).",
     "error": "describarr hit an error — check its logs.",
+    # A miss whose file is on the watch list. Not an outcome that is recorded
+    # (the logs keep "no_match"); only what the notice says. "Found" read as
+    # final, and the operator could not tell a miss that is looked for again
+    # from one that is not (2026-12-09).
+    "waiting": "No audio description yet. describarr will keep looking and will say when one turns up.",
 }
+
+# What a refusal adds when its file is on the watch list.
+_KEEP_LOOKING = "describarr will keep looking for another."
+
+# A file Sonarr has just imported that carries its own description: a release
+# posted with one. Said as a description, to everyone who hears of those.
+_ARRIVED_MESSAGE = "Arrived with its own audio description."
 
 # A no_match that carries a reason is a donor that was found and refused. It
 # used to read "Added — no audio description available", which is false (one
@@ -1245,12 +1366,14 @@ def _joined(names) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def _refusal_message(reason: Refusal) -> str:
+def _refusal_message(reason: Refusal, keep_looking: bool = False) -> str:
     """A refusal in words, saying how many recordings were tried and from where.
 
     "Tried 3 audio descriptions (2 from AudioVault, 1 from <a source's label>);
     none lined up with this copy, so the file was left alone. (match score 2%)": the
     old one-description wording read as if the second catalogue was never asked.
+    *keep_looking* adds that the file is looked for again, ahead of the cause,
+    which stays last (a summary reads the cause from the end).
     """
     counts: dict[str, int] = {}
     for source in reason.sources:
@@ -1269,6 +1392,8 @@ def _refusal_message(reason: Refusal) -> str:
     same = [source for source in dict.fromkeys(reason.same)]
     if same:
         head += f" {_joined(same)} had the same recording."
+    if keep_looking:
+        head += f" {_KEEP_LOOKING}"
     return f"{head} ({_plain_reason(reason)})"
 
 
@@ -1276,6 +1401,10 @@ def _notify_message(outcome: str, reason: Optional[str]) -> str:
     """The Pushover body for an outcome."""
     if isinstance(reason, DamagedSource):
         return f"The file was left alone: {reason}."
+    if outcome == "waiting":
+        if isinstance(reason, Refusal):
+            return _refusal_message(reason, keep_looking=True)
+        return _OUTCOME_MESSAGES["waiting"]
     if outcome == "no_match" and isinstance(reason, Refusal):
         return _refusal_message(reason)
     if outcome == "no_match" and reason:
@@ -1310,9 +1439,29 @@ def _log_terminal_decision(config: Config, label: str, outcome: str, reason: Opt
         logger.debug("Terminal decision-log write failed.", exc_info=True)
 
 
+def _said_outcome(config: Config, outcome: str, reason: Optional[str],
+                  path: str | Path | None, arrived: bool) -> str:
+    """The outcome a notice is worded and counted as, which the logs do not record.
+
+    A miss whose file is on the watch list is "waiting": it will be looked for
+    again. An import that carries its own description is "described" to those
+    who hear of descriptions; any other file found already described stays
+    the operator's "already_described".
+    """
+    if outcome == "already_described" and arrived:
+        return "described"
+    if outcome == "no_match" and path and (reason is None or isinstance(reason, Refusal)):
+        try:
+            if _watch_list(config).get(path) is not None:
+                return "waiting"
+        except Exception:
+            logger.debug("Could not read the watch list for a notice.", exc_info=True)
+    return outcome
+
+
 def _notify_outcome(
     config: Config, label: str, outcome: str, reason: Optional[str] = None,
-    path: str | Path | None = None, group: Optional[str] = None,
+    path: str | Path | None = None, group: Optional[str] = None, arrived: bool = False,
 ) -> None:
     """Send the Pushover for an outcome (with the specific cause appended when
     known), or hold it for its show's summary; record the terminal decision
@@ -1320,21 +1469,24 @@ def _notify_outcome(
     file's latest for /outcome. Only the notification waits.
 
     *group* is the show (`show_group`) or `FILMS`; read from the label when
-    not given. See `held_notifications`."""
+    not given. See `held_notifications`. *arrived* marks a file Sonarr has
+    just imported (see `_said_outcome`)."""
     if reason == ALREADY_DESCRIBED:
         # The sentinel is a signal to this function, not prose for the operator.
         reason = None
-    message = _notify_message(outcome, reason)
+    # What is recorded stays `outcome`; `said` is only how the notice puts it.
+    said = _said_outcome(config, outcome, reason, path, arrived)
+    message = _ARRIVED_MESSAGE if said != outcome and said == "described" else _notify_message(said, reason)
     held = _held_notifications(config)
     group = group or _notify_group(label)
     now = time.time()
-    described_file = str(path) if path and outcome == "described" else None
-    if held.offer(group, label, outcome, message, now, path=described_file):
+    described_file = str(path) if path and said == "described" else None
+    if held.offer(group, label, said, message, now, path=described_file):
         unsent = Due(group, last=now)
         if not notify.send(f"describarr: {label}", message):
-            unsent.operator, unsent.operator_since = [entry(label, outcome, message)], now
+            unsent.operator, unsent.operator_since = [entry(label, said, message)], now
         # Everyone who asked to hear about new descriptions, through the homelab hub.
-        if outcome == "described" and not notify.send_hub(
+        if said == "described" and not notify.send_hub(
                 "described", "Audio description added", label):
             unsent.everyone, unsent.everyone_since = [label], now
         # And Jellyfin, which tells its own users who asked, finding the file by its path.
@@ -1403,11 +1555,12 @@ def _tell_jellyfin(group: str, items: list[dict]) -> bool:
 
 # A summary lists problems first, so one cut to Pushover's length keeps them;
 # its count line leads with what was described.
-_HELD_LINE_ORDER = ("error", "no_match", "queued", "described", "already_described")
+_HELD_LINE_ORDER = ("error", "no_match", "waiting", "queued", "described", "already_described")
 _HELD_COUNT_WORDS = {
     "described": "described",
     "already_described": "already described",
     "no_match": "no match",
+    "waiting": "still waiting",
     "queued": "queued",
     "error": "failed",
 }
@@ -1534,7 +1687,8 @@ def _summary_message(entry: dict, shared: frozenset | set = frozenset()) -> str:
         why = cause.group("cause")
         if re.fullmatch(r"match score \d+%", why):
             why = "match score too low"
-        return f"No recording lined up with this copy, so the file was left alone ({why})."
+        line = f"No recording lined up with this copy, so the file was left alone ({why})."
+        return f"{line} {_KEEP_LOOKING}" if entry.get("outcome") == "waiting" else line
     return message
 
 
@@ -1622,7 +1776,7 @@ def _worker_handle_hook(item: dict, config: Config, pending: PendingQueue) -> No
 
     _notify_outcome(
         config, result["label"], result["outcome"], result.get("reason"),
-        path=result.get("path"), group=result.get("group"))
+        path=result.get("path"), group=result.get("group"), arrived=bool(result.get("arrived")))
 
 
 def _worker_handle_retry_episode(item: dict, config: Config, pending: PendingQueue) -> None:
@@ -1653,6 +1807,9 @@ def _worker_handle_retry_episode(item: dict, config: Config, pending: PendingQue
             described, reason = process_episode(
                 client, config, video_path, title, season, episode,
                 extra_episodes=extra_episodes, series_year=series_year,
+                # A whole folder's misses do not join the watch list: a
+                # library's old undescribed seasons would bury the new episodes.
+                watch=not item.get("from_scan"),
             )
     except DailyLimitReached:
         _get_retry_queue(config).add_episodes(
@@ -1660,11 +1817,21 @@ def _worker_handle_retry_episode(item: dict, config: Config, pending: PendingQue
         )
         _notify_outcome(config, label, "queued", path=video_path, group=show_group(title))
         return
+    _remember_in_nomatch_cache(config, title, season, [episode, *extra_episodes], video_path,
+                               described, reason)
+
+    _notify_outcome(config, label, _episode_outcome(described, reason), reason, path=video_path,
+                    group=show_group(title))
+
+
+def _remember_in_nomatch_cache(config: Config, title: str, season: int, episodes: list[int],
+                               video_path: Path, described: bool, reason) -> None:
+    """Keep the show's record of episodes no source could cover in step with a look."""
     nomatch = NoMatchCache(
         config.cache_dir / "shows" / _safe_dirname(title) / _NOMATCH_FILENAME,
         config.nomatch_ttl_days,
     )
-    keys = [NoMatchCache.key(season, e) for e in [episode, *extra_episodes]]
+    keys = [NoMatchCache.key(season, e) for e in episodes]
     if described:
         # Whatever we believed about this episode is now out of date either way.
         for key in keys:
@@ -1677,8 +1844,136 @@ def _worker_handle_retry_episode(item: dict, config: Config, pending: PendingQue
         for key in keys:
             nomatch.record_miss(key, video_path)
 
+
+# After a source failed one of the daily pass's looks, the rest of the pass is
+# let go for this long: a source that is down would otherwise be asked, and
+# time out, once for every waiting episode, with imports queued behind them.
+_RECHECK_PAUSE_SECONDS = 3600
+_recheck_paused_until = 0.0
+
+
+def _worker_handle_recheck(item: dict, config: Config, pending: PendingQueue) -> None:
+    """The watch list's daily pass: queue a look for each waiting episode whose turn it is.
+
+    The catalogue is asked what it has added since the last pass, in one
+    request, and a show it has added an entry for has its waiting episodes
+    looked at whatever their turn. A catalogue that cannot be asked costs
+    nothing but that: the pass goes by the schedule, and asks from the same
+    day the next time. See `recheck` for the choosing.
+    """
+    watching = _watch_list(config)
+    if not watching.enabled:
+        return
+    dropped = watching.prune()
+    waiting = watching.entries()
+    if not waiting:
+        return
+    today = datetime.now().date()
+    with_news: set[str] = set()
+    since = recheck.ask_since(watching.catalogue_checked(), today)
+    try:
+        added = _get_client(config).added_since("show", since)
+    except Exception as exc:
+        logger.warning("Could not ask AudioVault what it has added since %s (%s: %s); "
+                       "looking by the schedule alone.", since.isoformat(), type(exc).__name__, exc)
+    else:
+        with_news = recheck.shows_with_news(waiting, added)
+        watching.set_catalogue_checked(today.isoformat())
+    # A look already queued (a pass asked for twice, or one still being worked through) is not queued again.
+    queued = {queued_item.get("path") for queued_item in pending.load()
+              if queued_item.get("type") == "recheck_episode"}
+    chosen = [one for one in recheck.choose(waiting, today, with_news) if one["path"] not in queued]
+    for one in chosen:
+        pending.push({"type": "recheck_episode", "path": one["path"]})
+    logger.info(
+        "Watch list: %d waiting (%d dropped as gone or too old), %d to look at again%s.",
+        len(waiting), dropped, len(chosen),
+        f"; the catalogue has news of {_joined(sorted(with_news))}" if with_news else "",
+    )
+
+
+def _worker_handle_recheck_episode(item: dict, config: Config, pending: PendingQueue) -> None:
+    """One waiting episode, looked for again. Says nothing when there is still nothing.
+
+    The episode was told of as waiting when it was missed, so a look that
+    finds nothing new is not news. A description is, and so is a recording
+    that has turned up and been refused. A source that cannot be reached, or
+    a day's downloads used up, leaves the episode for the next pass.
+    """
+    global _recheck_paused_until
+    watching = _watch_list(config)
+    waiting = watching.get(item.get("path", ""))
+    if waiting is None:
+        return  # described, replaced or dropped since the pass chose it
+    video_path = Path(waiting["path"])
+    if not video_path.is_file() or time.time() < _recheck_paused_until:
+        return
+    try:
+        title = str(waiting["title"])
+        season = int(waiting["season"])
+        episodes = [int(number) for number in waiting["episodes"]]
+        episode = episodes[0]
+    except (KeyError, ValueError, TypeError, IndexError):
+        logger.error("Watch list entry malformed, not looked at: %r", waiting)
+        return
+    label = _waiting_label(waiting)
+    try:
+        client = _get_client(config)
+        with _set_current_job({"type": "episode", "title": title, "season": season,
+                               "episode": episode, "path": str(video_path)}):
+            # The title and the air date are asked of Sonarr afresh, so a
+            # correction there reaches the list; the list keeps what it had
+            # when Sonarr cannot say.
+            described, reason = process_episode(
+                client, config, video_path, title, season, episode,
+                extra_episodes=episodes[1:], series_year=waiting.get("series_year", ""),
+                recheck=True,
+            )
+    except DailyLimitReached:
+        logger.info("%s: today's downloads are used up; it stays on the watch list.", label)
+        return
+    except Exception as exc:
+        if not _is_transient(exc):
+            raise
+        _recheck_paused_until = time.time() + _RECHECK_PAUSE_SECONDS
+        logger.warning("%s: a source could not be reached (%s); the rest of this pass is let "
+                       "go, and the watch list is looked over again tomorrow.",
+                       label, type(exc).__name__)
+        return
+    _remember_in_nomatch_cache(config, title, season, episodes, video_path, described, reason)
+    if not described and reason is None:
+        return
     _notify_outcome(config, label, _episode_outcome(described, reason), reason, path=video_path,
                     group=show_group(title))
+
+
+def _waiting_as_read(waiting: dict) -> dict:
+    """A watch list entry as /watching shows it: times as dates, the recordings tried and not kept counted."""
+    def when(seconds) -> str:
+        if not isinstance(seconds, (int, float)) or seconds <= 0:
+            return ""
+        return datetime.fromtimestamp(seconds).strftime("%Y-%m-%dT%H:%M:%S")
+
+    copies = waiting.get("copies") or {}
+    return {
+        "path": waiting.get("path", ""),
+        "title": waiting.get("title", ""),
+        "season": waiting.get("season"),
+        "episodes": waiting.get("episodes") or [],
+        "episode_title": waiting.get("episode_title", ""),
+        "air_date": waiting.get("air_date", ""),
+        "waiting_since": when(waiting.get("added")),
+        "last_look": when(waiting.get("last_look")),
+        "looks": waiting.get("looks", 0),
+        "recordings_tried": len(waiting.get("refused") or {}),
+        "sonarr_searches": copies.get("searches", 0),
+        "sonarr_last_search": when(copies.get("last_search")),
+        "copies_asked_of_sonarr": [
+            {"title": copy.get("title", ""), "at": when(copy.get("at"))}
+            for copy in copies.get("asked") or []
+        ],
+        "sonarr_closed": copies.get("closed", ""),
+    }
 
 
 def _worker_handle_retry_movie(item: dict, config: Config, pending: PendingQueue) -> None:
@@ -1845,6 +2140,7 @@ def _worker_handle_retry_dir(item: dict, config: Config, pending: PendingQueue) 
             "path": str(video_path),
             "season": season,
             "episode": episode,
+            "from_scan": True,
         }
         if series_year:
             entry["series_year"] = series_year

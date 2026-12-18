@@ -6,9 +6,10 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -55,6 +56,30 @@ def _search_queries(query: str) -> list[str]:
         if variant and variant not in queries:
             queries.append(variant)
     return queries
+
+
+# A search answers 100 entries a page, in name order, with a link to the next.
+# Only the first page was ever read, so a show whose name is a common word was
+# cut off before its own entries: "You" has 181, and "You - Season 1 (2018)"
+# is on page two (2026-12-09). Ten pages is far past any real title.
+_MAX_SEARCH_PAGES = 10
+# The pager's link to the following page:
+# <a class="page-link" href="https://audiovault.net/shows?search=You&amp;page=2" rel="next" ...>
+_NEXT_PAGE_LINK_RE = re.compile(r"<a\b[^>]*\brel=[\"']next[\"'][^>]*>", re.IGNORECASE)
+_PAGE_NUMBER_RE = re.compile(r"[?&;]page=(\d+)")
+
+# How long a search's answer is reused. Looking up a season's episodes one
+# after another asked the same question of the site for each of them.
+_SEARCH_MEMO_SECONDS = 600
+
+
+def _next_page(html: str) -> Optional[int]:
+    """The number of the page after this one, or None on the last page."""
+    link = _NEXT_PAGE_LINK_RE.search(html or "")
+    if not link:
+        return None
+    number = _PAGE_NUMBER_RE.search(link.group(0))
+    return int(number.group(1)) if number else None
 
 
 def _is_login_url(url: str) -> bool:
@@ -126,6 +151,10 @@ _HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-CA,en;q=0.5",
 }
+
+
+# What the by-date form can be asked for, in the form's own words.
+_DATED_KINDS = frozenset({"show", "movie"})
 
 
 class LoginError(RuntimeError):
@@ -269,7 +298,17 @@ class AudioVaultClient:
         (2021)" answers the swapped spelling and the film asked for, "Tom and
         Jerry The Movie (1992)", answers only the collapsed one. The matcher
         chooses between them (by year, by title words), so it sees them all.
+
+        An answer is reused for `_SEARCH_MEMO_SECONDS`: a season's episodes
+        looked up one after another all ask for the same show.
         """
+        # Tests build a client without running __init__, so neither attribute is taken for granted.
+        clock: Callable[[], float] = getattr(self, "_clock", None) or time.monotonic
+        memo: dict = self.__dict__.setdefault("_search_memo", {})
+        now = clock()
+        remembered = memo.get((path, query))
+        if remembered is not None and now - remembered[0] < _SEARCH_MEMO_SECONDS:
+            return [dict(entry) for entry in remembered[1]]
         results: list[dict] = []
         seen: set[str] = set()
         for spelling in _search_queries(query):
@@ -279,29 +318,99 @@ class AudioVaultClient:
                 if entry["url"] not in seen:
                     seen.add(entry["url"])
                     results.append(entry)
+        # Old answers go before a new one is kept, so the memo never outgrows the shows in play.
+        for key in [key for key, (kept_at, _) in memo.items() if now - kept_at >= _SEARCH_MEMO_SECONDS]:
+            del memo[key]
+        memo[(path, query)] = (now, [dict(entry) for entry in results])
         return results
 
     def _search_once(self, path: str, query: str) -> list[dict]:
-        resp = self._session.get(
-            f"{BASE_URL}{path}",
-            params={"search": query},
-            timeout=30,
+        """Every entry one spelling finds, over all the pages of its answer."""
+        entries: list[dict] = []
+        page = 1
+        for _ in range(_MAX_SEARCH_PAGES):
+            html = self._search_page(path, query, page)
+            if html is None:
+                return entries
+            entries.extend(_parse_results_table(html))
+            following = _next_page(html)
+            # A pager that does not move forward is not followed: it would never end.
+            if following is None or following <= page:
+                return entries
+            page = following
+        logger.warning(
+            "AudioVault's answer for %r runs past %d pages; the rest was not read.",
+            query, _MAX_SEARCH_PAGES,
         )
+        return entries
+
+    def _search_page(self, path: str, query: str, page: int) -> Optional[str]:
+        """One page of a search's answer, or None when the session could not be renewed."""
+        params = {"search": query}
+        if page > 1:
+            params["page"] = str(page)
+        resp = self._session.get(f"{BASE_URL}{path}", params=params, timeout=30)
         resp.raise_for_status()
         if _is_login_url(resp.url):
             self._relogin()
-            resp = self._session.get(
-                f"{BASE_URL}{path}",
-                params={"search": query},
-                timeout=30,
-            )
+            resp = self._session.get(f"{BASE_URL}{path}", params=params, timeout=30)
             resp.raise_for_status()
             if _is_login_url(resp.url):
                 logger.error(
                     "AudioVault search failed after re-login — credentials may be invalid."
                 )
-                return []
-        return _parse_results_table(resp.text)
+                return None
+        return resp.text
+
+    # ------------------------------------------------------------------
+    # What the catalogue has added
+    # ------------------------------------------------------------------
+
+    def added_since(self, kind: str, since: date) -> list[dict]:
+        """Every entry of *kind* ("show" or "movie") added on or after *since*.
+
+        This is the site's own "Search By Date" form. One request covers the
+        whole catalogue, which is what makes looking again every day cheap:
+        the alternative is a search per show. Entries come back as a search's
+        do, ``{"name", "url"}``. Raises what the request raised, so a caller
+        can tell "nothing new" from "could not ask".
+        """
+        if kind not in _DATED_KINDS:
+            raise ValueError(f"kind must be one of {sorted(_DATED_KINDS)}, not {kind!r}")
+        token = self._form_token()
+        entries: list[dict] = []
+        page = 1
+        for _ in range(_MAX_SEARCH_PAGES):
+            html = self._added_page(kind, since, token, page)
+            entries.extend(_parse_results_table(html))
+            following = _next_page(html)
+            if following is None or following <= page:
+                return entries
+            page = following
+        logger.warning(
+            "AudioVault lists more than %d pages of %ss added since %s; the rest was not read.",
+            _MAX_SEARCH_PAGES, kind, since.isoformat(),
+        )
+        return entries
+
+    def _form_token(self) -> str:
+        """The token the site's forms must carry, read from a page that has one."""
+        resp = self._get_with_relogin(f"{BASE_URL}/shows", timeout=30)
+        resp.raise_for_status()
+        token_input = BeautifulSoup(resp.text, "html.parser").find("input", {"name": "_token"})
+        if not token_input:
+            raise LoginError("Could not find the form token on AudioVault's shows page.")
+        return token_input["value"]
+
+    def _added_page(self, kind: str, since: date, token: str, page: int) -> str:
+        """One page of the by-date answer. Its later pages are the same form sent to ?page=N; asking for them any other way is refused (2026-12-09)."""
+        url = f"{BASE_URL}/search" if page <= 1 else f"{BASE_URL}/search?page={page}"
+        form = {"_token": token, "date": since.isoformat(), "type": kind}
+        resp = self._session.post(url, data=form, timeout=30)
+        resp.raise_for_status()
+        if _is_login_url(resp.url):
+            raise LoginError("AudioVault asked for a sign-in in answer to the by-date search.")
+        return resp.text
 
     # ------------------------------------------------------------------
     # Download

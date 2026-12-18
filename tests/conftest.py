@@ -73,6 +73,9 @@ def fake_config(tmp_path=None, **overrides):
         "notify_quiet_minutes": _Config.notify_quiet_minutes,
         "notify_max_wait_minutes": _Config.notify_max_wait_minutes,
         "memory_reserve_mb": _Config.memory_reserve_mb,
+        "min_score": _Config.min_score,
+        "watch_days": _Config.watch_days,
+        "described_format": _Config.described_format,
     }
     base.update(overrides)
     return _types.SimpleNamespace(**base)
@@ -99,7 +102,7 @@ def _no_real_cgroup_reads(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_live_services(monkeypatch):
-    """Tests never reach a real Jellyfin, Pushover or notifications hub.
+    """Tests never reach a real Jellyfin, Pushover, notifications hub or Sonarr.
 
     Every publish now tells Jellyfin its file changed, and a publish is what
     most workflow tests drive. A shell that carries the production settings
@@ -107,5 +110,5 @@ def _no_live_services(monkeypatch):
     report per test. Tests of a notifier set the settings they need.
     """
     for name in ("JELLYFIN_URL", "JELLYFIN_API_KEY", "PUSHOVER_TOKEN", "PUSHOVER_USER",
-                 "NOTIFY_HUB_URL", "NOTIFY_HUB_TOKEN"):
+                 "NOTIFY_HUB_URL", "NOTIFY_HUB_TOKEN", "SONARR_URL", "SONARR_API_KEY"):
         monkeypatch.delenv(name, raising=False)

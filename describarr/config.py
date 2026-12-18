@@ -121,6 +121,18 @@ class Config:
     # host_memory). Matt's host kills an alignment under 1500 MB free; the
     # default leaves 500 MB beyond that.
     memory_reserve_mb: int = 2000
+    # An episode no source could describe when it arrived goes on a list and is
+    # looked for again: daily at first, then weekly, then monthly, and at once
+    # when AudioVault adds an entry for its show (see watch_list and recheck).
+    # After this many days it is given up. 0 switches the list off: nothing
+    # joins it or is looked for, and what it holds is kept.
+    watch_days: int = 365
+    # The name of the Sonarr custom format that marks a release as carrying an
+    # audio description of its own. With it set (and SONARR_URL and
+    # SONARR_API_KEY), describarr asks Sonarr for such a copy of each recently
+    # aired episode on the list and has Sonarr fetch it (see
+    # described_releases). Empty: Sonarr is never asked to fetch anything.
+    described_format: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -192,6 +204,18 @@ class Config:
         if memory_reserve_mb < 0:
             raise ValueError("DESCRIBARR_MEMORY_RESERVE_MB must be ≥ 0.")
 
+        raw_watch_days = os.environ.get("DESCRIBARR_WATCH_DAYS", "365").strip()
+        try:
+            watch_days = int(raw_watch_days)
+        except ValueError:
+            raise ValueError(
+                f"DESCRIBARR_WATCH_DAYS must be a whole number of days; got {raw_watch_days!r}"
+            )
+        if watch_days < 0:
+            raise ValueError("DESCRIBARR_WATCH_DAYS must be ≥ 0.")
+
+        described_format = os.environ.get("DESCRIBARR_DESCRIBED_FORMAT", "").strip()
+
         return cls(
             email=email,
             password=password,
@@ -208,4 +232,6 @@ class Config:
             notify_quiet_minutes=notify_quiet_minutes,
             notify_max_wait_minutes=notify_max_wait_minutes,
             memory_reserve_mb=memory_reserve_mb,
+            watch_days=watch_days,
+            described_format=described_format,
         )

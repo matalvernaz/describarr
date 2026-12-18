@@ -23,6 +23,7 @@ import subprocess
 import time
 import uuid
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -72,12 +73,16 @@ from .matcher import (
     extract_episode,
     find_movie,
     find_season,
+    find_season_elsewhere,
     names_whole_title,
     neighbour_donors,
+    number_names_another,
     search_segments,
+    titled_recording,
     whole_recording_stem,
 )
 from .retry_queue import RetryQueue
+from .sonarr import episode_air_date as sonarr_episode_air_date
 from .sonarr import episode_title as sonarr_episode_title
 from .sources import episode_candidates_from, load_extra_sources
 from .titles import (
@@ -89,6 +94,7 @@ from .titles import (
     episode_title_from_filename,
     episode_title_from_nfo,
 )
+from .watch_list import WatchList
 
 # Errors we treat as transient (re-queue and retry on next drain).
 # AudioVault occasional 5xx, a flaky Cloudflare edge, or a stalled CDN
@@ -321,6 +327,114 @@ logger = logging.getLogger(__name__)
 ALREADY_DESCRIBED = "already-described"
 
 
+# Raised by one whenever the rules that accept or refuse a recording change, so
+# what the watch list remembers as refused is not held against the new rules.
+_GATE_REVISION = 1
+
+# An episode that aired within this many days is recent: its recording may sit
+# in whatever entry the catalogue added last (see matcher.find_season_elsewhere).
+_RECENT_AIR_DAYS = 400
+
+
+def _gate_stamp(config) -> str:
+    """What a refusal was judged by: the engine, the pass mark and the rules' revision."""
+    return f"{engine_version() or '?'}|{getattr(config, 'min_score', '')}|{_GATE_REVISION}"
+
+
+def _watch_list(config) -> Optional[WatchList]:
+    """The list of files still waiting for a description, or None when it is
+    switched off (or the configuration is a test's stand-in without one)."""
+    cache_dir = getattr(config, "cache_dir", None)
+    keep_days = getattr(config, "watch_days", 0)
+    if cache_dir is None or not isinstance(keep_days, int) or keep_days <= 0:
+        return None
+    return WatchList.in_cache(cache_dir, keep_days)
+
+
+def _aired(air_date: str) -> tuple[Optional[int], bool]:
+    """The year in an "YYYY-MM-DD" air date, and whether that day is recent; ``(None, False)`` for no date."""
+    try:
+        day = datetime.strptime((air_date or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None, False
+    age = (datetime.now().date() - day).days
+    return day.year, age <= _RECENT_AIR_DAYS
+
+
+def _refused_before(audio_path: Path, refused_before: frozenset, label: str) -> bool:
+    """True, and logged, when an earlier look tried this very recording for this very file and did not keep it.
+
+    Only the watch list's own look is given such a memory: the recording, the
+    file, the engine and the gate are all the same, so the answer would be too,
+    at five to ten minutes an alignment. That holds for a recording the gate
+    refused and for one the engine failed on (see :func:`_note_refusal`). An
+    unreadable file is never skipped.
+    """
+    if not refused_before:
+        return False
+    try:
+        digest = _donor_digest(audio_path)
+    except OSError:
+        return False
+    if digest not in refused_before:
+        return False
+    logger.info("%s: %s was tried for this file before and nothing has changed; not "
+                "aligning it again.", label, audio_path.name)
+    return True
+
+
+def _note_refusal(audio_path: Path, refused_now: Optional[list]) -> None:
+    """Add a recording that has just been tried and not kept to *refused_now*, by content.
+
+    The gate refusing it and the engine failing on it are remembered alike. A
+    failure is told of once, as an error, and the engine fails the same way on
+    the same two files, so the list's own look gives such a recording the one
+    try an import gives it: a waiting episode would otherwise be aligned, and
+    told of as an error, at every look (South Park S29E02, whose combined file
+    came out twice the picture's length, 2026-12-09). An engine stopped for
+    memory never reaches here, so that recording is tried again; and a retry
+    by hand, a new engine or another copy of the file tries everything.
+    """
+    if refused_now is None:
+        return
+    try:
+        refused_now.append(_donor_digest(audio_path))
+    except OSError:
+        pass
+
+
+def _keep_watch(
+    watching: WatchList, video_path: Path, described: bool, reason, *, series_title: str,
+    series_year: str, season: int, episodes: list[int], found: dict, watch: bool,
+    refused_now: list, gate: str,
+) -> None:
+    """Bring the watch list up to date with how a look for one episode ended.
+
+    Described, by this look or before it: the file leaves the list. Nothing
+    found, what was found refused, or the engine failing on it: it joins (or
+    stays), with the recordings just tried. The episode still has no
+    description, and another recording or a described copy can still turn up.
+    A copy nothing can line up with (damaged, no English sound) leaves. Any
+    other ending (the file replaced in mid-look) changes nothing.
+    """
+    if described:
+        watching.remove(video_path)
+        return
+    if isinstance(reason, DamagedSource):
+        watching.remove(video_path)
+        return
+    if not (reason is None or isinstance(reason, (Refusal, EngineFailure))):
+        return
+    if not watch and watching.get(video_path) is None:
+        return
+    watching.add(
+        video_path, series_title, series_year, season, episodes,
+        episode_title=found.get("episode_title", ""), air_date=found.get("air_date", ""),
+    )
+    watching.looked(video_path)
+    watching.remember_refusals(video_path, refused_now, gate)
+
+
 def process_episode(
     client: AudioVaultClient,
     config: Config,
@@ -331,6 +445,61 @@ def process_episode(
     extra_episodes: Optional[list[int]] = None,
     series_year: str = "",
     episode_title: str = "",
+    air_date: str = "",
+    watch: bool = True,
+    recheck: bool = False,
+) -> tuple[bool, Optional[str]]:
+    """
+    Find and align the audio description for a single TV episode, and keep the
+    watch list in step with how that ended (see :func:`_keep_watch`).
+
+    *watch* is whether an episode nothing could describe goes on the watch
+    list to be looked for again; a scan of a whole folder passes False, so a
+    library's old undescribed seasons do not all join it. *recheck* marks the
+    watch list's own look, which skips the recordings already refused for this
+    very file. The rest is :func:`_look_for_episode`'s.
+    """
+    all_episodes = [episode] + list(extra_episodes or [])
+    watching = _watch_list(config)
+    gate = _gate_stamp(config)
+    refused_before: frozenset = frozenset()
+    if recheck and watching is not None:
+        refused_before = watching.refused(video_path, gate)
+    refused_now: list[str] = []
+    found: dict = {}
+    described, reason = _look_for_episode(
+        client, config, video_path, series_title, season, episode,
+        extra_episodes=extra_episodes, series_year=series_year, episode_title=episode_title,
+        air_date=air_date, refused_before=refused_before, refused_now=refused_now, found=found,
+    )
+    if watching is not None:
+        try:
+            _keep_watch(
+                watching, video_path, described, reason, series_title=series_title,
+                series_year=series_year, season=season, episodes=all_episodes, found=found,
+                watch=watch, refused_now=refused_now, gate=gate,
+            )
+        except Exception:
+            # The list is a convenience; it must never be why a look fails.
+            logger.warning("Could not bring the watch list up to date for %s.",
+                           video_path.name, exc_info=True)
+    return described, reason
+
+
+def _look_for_episode(
+    client: AudioVaultClient,
+    config: Config,
+    video_path: Path,
+    series_title: str,
+    season: int,
+    episode: int,
+    extra_episodes: Optional[list[int]] = None,
+    series_year: str = "",
+    episode_title: str = "",
+    air_date: str = "",
+    refused_before: frozenset = frozenset(),
+    refused_now: Optional[list] = None,
+    found: Optional[dict] = None,
 ) -> tuple[bool, Optional[str]]:
     """
     Find and align the audio description for a single TV episode.
@@ -344,6 +513,15 @@ def process_episode(
     *series_year* is the year the series began (Sonarr's ``sonarr_series_year``).
     It disambiguates a reboot that shares its parent's title and season
     numbering; absent, matching behaves exactly as it did before.
+
+    *air_date* is the day the episode aired ("YYYY-MM-DD"), from Sonarr's hook
+    or, failing that, asked of Sonarr. Its year ranks a season's entries, and
+    it bounds the search for a season the catalogue numbers differently.
+
+    *refused_before* holds the recordings (by content) an earlier look refused
+    for this very file; they are passed over. Every recording this look
+    refuses is added to *refused_now*, and the title and air date it settled
+    on are left in *found*, all for the watch list.
 
     *extra_episodes* covers Sonarr's multi-episode files (S01E01E02 etc.):
     one alignment runs against the primary *episode*'s AD audio, but every
@@ -389,6 +567,11 @@ def process_episode(
         title, title_from = episode_title_from_filename(video_path.name), "its file name"
     if title:
         logger.info("Episode title for %s: %r (from %s).", label, title, title_from)
+    if not air_date:
+        air_date = sonarr_episode_air_date(video_path, season, episode)
+    air_year, aired_lately = _aired(air_date)
+    if found is not None:
+        found["episode_title"], found["air_date"] = title, air_date if air_year else ""
     tried: set[str] = set()
 
     search_title = _strip_title_qualifiers(series_title)
@@ -398,22 +581,21 @@ def process_episode(
     # case a private provider exists to cover. Returning here skipped them.
     results = client.search_shows(search_title)
     candidates: list[dict] = []
+    year = series_year or _year_suffix(series_title)
     if not results:
         logger.warning(
             "AudioVault has no results for show: %r%s", series_title, stripped_note
         )
     else:
-        candidates = find_season(
-            results, series_title, season,
-            series_year or _year_suffix(series_title),
-        )
+        candidates = find_season(results, series_title, season, year, air_year)
         if not candidates:
             logger.warning("No season %d entry found for %r.", season, series_title)
     if not candidates:
-        candidates = _season_by_title_segments(
-            client, search_title, series_title, season,
-            series_year or _year_suffix(series_title),
+        candidates, segment_results = _season_by_title_segments(
+            client, search_title, series_title, season, year, air_year,
         )
+        if candidates:
+            results = segment_results
 
     # Season zips are cached by download URL so we only fetch each season once.
     # Each candidate gets its own extract subdirectory so different zips don't
@@ -429,6 +611,9 @@ def process_episode(
     # Packs already on disk, for the last-resort neighbour search below.
     visited_packs: list[tuple[Path, Path]] = []
     nearby_refused = 0
+    # Whether a pack found by the season's number files this episode's number
+    # under another episode's title: the sign of a different numbering.
+    numbered_differently = False
     try:
         for candidate in candidates:
             try:
@@ -441,6 +626,14 @@ def process_episode(
                 zip_path, extract_dir, all_episodes, label, episode_title=title,
                 series_title=series_title, video_path=video_path,
             )
+            if len(all_episodes) == 1 and not numbered_differently:
+                try:
+                    numbered_differently = number_names_another(
+                        zip_path, extract_dir, episode, title, series_title)
+                except (OSError, zipfile.BadZipFile) as exc:
+                    # Only a sign to look further afield; never why a walk ends.
+                    logger.warning("%s: could not read %s for its episode titles: %s",
+                                   label, zip_path.name, exc)
             if not donors:
                 logger.warning(
                     "%r cannot cover %s — trying next candidate.", candidate["name"], label
@@ -448,6 +641,8 @@ def process_episode(
                 continue
             for audio_path in donors:
                 if _says_undescribed(audio_path, label):
+                    continue
+                if _refused_before(audio_path, refused_before, label):
                     continue
                 if _already_tried(audio_path, tried, label):
                     same_from.append(_AUDIOVAULT_LABEL)
@@ -466,6 +661,7 @@ def process_episode(
                         _mark_episode_done(zip_cache_dir, season, ep, extract_dir, zip_path)
                     return True, reason
                 reasons.add(reason, audio_path.name)
+                _note_refusal(audio_path, refused_now)
                 if not isinstance(reason, EngineFailure):
                     refused_from.append(_AUDIOVAULT_LABEL)
             logger.info("Candidate %r below threshold — trying next.", candidate["name"])
@@ -494,6 +690,8 @@ def process_episode(
                 for audio_path in source_candidates:
                     if _says_undescribed(audio_path, label):
                         continue
+                    if _refused_before(audio_path, refused_before, label):
+                        continue
                     if _already_tried(audio_path, tried, label):
                         same_from.append(_source_label(source))
                         continue
@@ -510,10 +708,47 @@ def process_episode(
                             _mark_episode_done(zip_cache_dir, season, ep)
                         return True, reason
                     reasons.add(reason, audio_path.name)
+                    _note_refusal(audio_path, refused_now)
                     if not isinstance(reason, EngineFailure):
                         refused_from.append(_source_label(source))
             finally:
                 source.close()
+
+        # The catalogue files this episode's number under another episode's
+        # title, so it numbers the show's seasons differently from the library
+        # (Futurama's 2026 season is Sonarr's 11 and the catalogue's 14,
+        # 2026-12-09). A few of the show's other packs are opened, and only a
+        # recording titled exactly as this episode is taken from them. The
+        # same gate judges it; the title only decides what is tried.
+        if numbered_differently:
+            elsewhere = find_season_elsewhere(
+                results, series_title, season, air_year, year,
+                already=candidates, recent=aired_lately,
+            )
+            for candidate in elsewhere:
+                zip_path = _get_cached(client, candidate["url"], zip_cache_dir, limiter)
+                extract_dir = zip_cache_dir / f"season_{season:02d}" / _safe_dirname(candidate["name"])
+                audio_path = titled_recording(zip_path, extract_dir, title, series_title)
+                if audio_path is None:
+                    logger.info("%s: nothing in %r is titled %r.", label, candidate["name"], title)
+                    continue
+                if (_says_undescribed(audio_path, label)
+                        or _refused_before(audio_path, refused_before, label)
+                        or _already_tried(audio_path, tried, label)):
+                    continue
+                logger.info("%s: %s in %r is titled as this episode; the catalogue numbers "
+                            "the season differently.", label, audio_path.name, candidate["name"])
+                published, reason = _align_and_keep(
+                    config, video_path, audio_path, label=label, episode_title=title,
+                    series_title=series_title, source=_AUDIOVAULT_LABEL,
+                )
+                if published:
+                    _mark_episode_done(zip_cache_dir, season, episode, extract_dir, zip_path)
+                    return True, reason
+                reasons.add(reason, audio_path.name)
+                _note_refusal(audio_path, refused_now)
+                if not isinstance(reason, EngineFailure):
+                    refused_from.append(_AUDIOVAULT_LABEL)
 
         # Last resort: a recording filed for this episode was aligned and held
         # something else, so the catalogue may have filed this episode's under
@@ -535,7 +770,9 @@ def process_episode(
                                    label, zip_path.name, exc)
                     continue
                 for audio_path in nearby:
-                    if _says_undescribed(audio_path, label) or _already_tried(audio_path, tried, label):
+                    if (_says_undescribed(audio_path, label)
+                            or _refused_before(audio_path, refused_before, label)
+                            or _already_tried(audio_path, tried, label)):
                         continue
                     logger.info(
                         "%s: the recordings filed for this episode did not match; trying "
@@ -557,6 +794,7 @@ def process_episode(
                         return True, f"{reason}; {note}" if reason else note
                     # The episode's own refusal stays the reported one: a
                     # neighbour's low score says nothing about this episode.
+                    _note_refusal(audio_path, refused_now)
                     if not isinstance(reason, EngineFailure):
                         nearby_refused += 1
     except (AlignmentResourceKill, SourceVanished, SourceTruncated) as exc:
@@ -572,8 +810,11 @@ def process_episode(
 
 def _season_by_title_segments(
     client: AudioVaultClient, search_title: str, series_title: str, season: int, year: str,
-) -> list[dict]:
-    """The season's catalogue entries found by searching the title's own parts.
+    air_year: Optional[int] = None,
+) -> tuple[list[dict], list[dict]]:
+    """The season's catalogue entries found by searching the title's own parts,
+    and the search results they were found among (the show's other entries,
+    for a season the catalogue numbers differently).
 
     AudioVault's search is a literal substring match, so a catalogue entry
     punctuated differently from the title is invisible to it: "Star Trek: Deep
@@ -589,11 +830,11 @@ def _season_by_title_segments(
         results = [r for r in client.search_shows(segment) if names_whole_title(search_title, r["name"])]
         if not results:
             continue
-        candidates = find_season(results, series_title, season, year)
+        candidates = find_season(results, series_title, season, year, air_year)
         if candidates:
             logger.info("Season %d of %r found by searching %r.", season, series_title, segment)
-            return candidates
-    return []
+            return candidates, results
+    return [], []
 
 
 def process_movie(

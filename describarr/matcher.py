@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Optional
 
 from .titles import (
-    _TRACK_NUMBER_MAX_DIGITS, donor_episode_title, donor_names_episode, says_undescribed,
-    titles_agree,
+    _TRACK_NUMBER_MAX_DIGITS, donor_episode_title, donor_names_episode, is_counter,
+    says_undescribed, titles_agree,
 )
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,7 @@ def _described_entries(results: list[dict]) -> list[dict]:
 
 def find_season(
     results: list[dict], title: str, season: int, series_year: str = "",
+    air_year: Optional[int] = None,
 ) -> list[dict]:
     """
     Return all results from *results* that plausibly match *title* and *season*,
@@ -119,7 +120,20 @@ def find_season(
         for any season; and
       * candidates are ranked by how near their year sits to the season's
         expected air year, then the walk is confined to the winner's year
-        (see ``_lock_to_release_year``).
+        (see ``_lock_to_release_year``); and
+      * when the catalogue's only first season of this title belongs to a
+        later production, everything dated from that production's start on is
+        dropped (see ``_later_production_start``).
+
+    *air_year* is the year this episode aired, when Sonarr could say. It is
+    the season's real year, where *series_year* plus the season number is only
+    the earliest it could be, so it replaces that guess for ranking: of two
+    entries carrying the season's number, the one dated nearest it leads and
+    the walk is confined to its year (Futurama has a "Season 08 (2011)" in one
+    numbering and a "Season 8 (2023)" in another, and Sonarr's season 8 is
+    2023's). It never drops an entry by itself. A catalogue's years can be
+    out by three (Family Guy's season 4, aired 2005, is filed as 2002, and it
+    is the right pack), which is as far as another numbering's season sits.
 
     The caller should try each candidate in order, stopping on the first that
     aligns above the score threshold.
@@ -147,10 +161,16 @@ def find_season(
             r for r in results
             if (_release_year(r["name"]) or start_year) >= start_year
         ]
+        other_start = _later_production_start(results, title_lower, start_year)
+        if other_start is not None:
+            results = _dated_before(results, other_start, start_year)
     # One season per year is the ceiling, so season N airs no earlier than
     # this. Later is ordinary (hiatus, revival) and carries no penalty beyond
-    # the distance itself.
+    # the distance itself. The year the episode aired, when known, is the
+    # season's real year and replaces the guess.
     expected_year = None if start_year is None else start_year + season - 1
+    if air_year is not None:
+        expected_year = air_year
 
     def _year_distance(name: str) -> int:
         """Sort key: how far a candidate's year sits from the expected one.
@@ -237,18 +257,91 @@ def find_season(
             logger.info("Season 1: also queued %d year-only fallback(s).", len(pass2))
         candidates = candidates + pass2
 
-    if start_year is not None:
-        # Only with a series year is the top-ranked candidate trustworthy
-        # enough to anchor on. Without one there is no signal separating a
-        # show from its reboot, and anchoring on the title/quality winner
-        # could silently exclude the right season instead of merely wasting a
-        # download on the wrong one.
+    if start_year is not None or air_year is not None:
+        # Only with a series year, or the year the episode aired, is the
+        # top-ranked candidate trustworthy enough to anchor on. Without one
+        # there is no signal separating a show from its reboot, and anchoring
+        # on the title/quality winner could silently exclude the right season
+        # instead of merely wasting a download on the wrong one.
         candidates = _lock_to_release_year(candidates)
 
     if not candidates:
         logger.warning("No season %d candidates found for %r.", season, title)
 
     return candidates
+
+
+def names_this_show(title: str, name: str, series_year: str = "") -> bool:
+    """Whether the catalogue entry *name* is one of this show's, whatever season it is for.
+
+    The tests :func:`find_season` applies before it looks at a season's
+    number, for asking of a newly added entry whether it is worth looking at
+    a show's waiting episodes again.
+    """
+    return bool(_this_shows_entries([{"name": name, "url": ""}], title, series_year))
+
+
+def find_season_elsewhere(
+    results: list[dict], title: str, season: int, air_year: Optional[int],
+    series_year: str = "", already: Optional[list[dict]] = None, recent: bool = False,
+) -> list[dict]:
+    """This show's packs worth opening for an episode the catalogue files under another season number.
+
+    A catalogue can number a show's seasons differently from the library:
+    Futurama's 2026 season is Sonarr's 11 and the catalogue's 14 (2026-12-09).
+    The number then finds another season's pack, and the right one is never
+    opened. These are the packs to open as well, best first:
+
+    * one dated the year the episode aired (*air_year*);
+    * the one the catalogue added last, when the episode aired lately
+      (*recent*): a new episode's recording arrives in a new entry, and its
+      year can be mistyped (that season 14 is filed as 2014);
+    * one dated the year before (a season is dated by the year it began), then
+      the year after (or by the year it was added).
+
+    Nothing points at any of them but a date, so they are offered apart from
+    :func:`find_season`'s, never one it offers for *season* (*already*, when
+    the caller has that list in hand), and the caller takes from them only a
+    recording titled as the episode (:func:`titled_recording`). It should ask
+    only with a sign that the numbering differs (:func:`number_names_another`):
+    each pack opened is a download, so at most ``_ELSEWHERE_LIMIT`` come back.
+    """
+    if air_year is None:
+        return []
+    # What the season's number already offers; a caller that has just asked passes it in.
+    if already is None:
+        already = find_season(results, title, season, series_year, air_year)
+    numbered = {entry["url"] for entry in already}
+    own = _this_shows_entries(results, title, series_year)
+    # The entry added last, whichever season it is for.
+    newest_url = None
+    if recent:
+        dated = [(entry_id, entry["url"]) for entry in own if (entry_id := _entry_id(entry)) is not None]
+        if dated:
+            newest_url = max(dated)[1]
+    title_lower = title.lower()
+    ranked: list[tuple[int, int, float, dict]] = []
+    for entry in own:
+        if entry["url"] in numbered:
+            continue
+        year = _release_year(entry["name"])
+        if year == air_year:
+            order = 0
+        elif entry["url"] == newest_url:
+            order = 1
+        elif year == air_year - 1:
+            order = 2
+        elif year == air_year + 1:
+            order = 3
+        else:
+            continue
+        similarity = _show_similarity(title_lower, entry["name"]) or 0.0
+        ranked.append((order, -_variant_quality(entry["name"]), -similarity, entry))
+    ranked.sort(key=lambda item: item[:3])
+    offered = [entry for *_, entry in ranked[:_ELSEWHERE_LIMIT]]
+    for entry in offered:
+        logger.info("Season candidate under another number: %r", entry["name"])
+    return offered
 
 
 def find_movie(results: list[dict], title: str, year: str) -> list[dict]:
@@ -571,6 +664,45 @@ def neighbour_donors(
     return found
 
 
+def number_names_another(
+    zip_path: Path, extract_dir: Path, episode: int, episode_title: str, series_title: str = "",
+) -> bool:
+    """Whether the pack files *episode*'s number under a title that names another episode.
+
+    The sign that a catalogue numbers a show's seasons differently from the
+    library: its "Season 11" holds "[S11.E07] Rage Against the Vaccine" where
+    Sonarr's S11E07 is an episode of three years later (Futurama, 2026-12-09).
+    True only when the number picks a file by its name, every file it picks
+    carries a title, and none agrees with *episode_title* even nearly. A
+    library title that is only a counter ("Episode 7") says nothing.
+    """
+    if not episode_title or is_counter(episode_title) or zip_path.suffix.lower() in _AUDIO_EXTS:
+        return False
+    numbered = _numbered(_extracted_audio(zip_path, extract_dir), episode)
+    if not numbered:
+        return False
+    return all(
+        donor_names_episode(episode_title, audio.name, series_title=series_title, fuzzy=True) is False
+        for audio in numbered
+    )
+
+
+def titled_recording(
+    zip_path: Path, extract_dir: Path, episode_title: str, series_title: str = "",
+) -> Optional[Path]:
+    """The pack's file titled exactly as *episode_title*, whatever number it carries; None when it has none.
+
+    For a pack opened on a date alone (:func:`find_season_elsewhere`), where
+    the title is the only thing that says a file is this episode: a near
+    spelling is not taken, and a title that is only a counter finds nothing.
+    """
+    if not episode_title or is_counter(episode_title) or zip_path.suffix.lower() in _AUDIO_EXTS:
+        return None
+    audio_files = _extracted_audio(zip_path, extract_dir)
+    best, level = _best_title_match(audio_files, episode_title, series_title, exclude=set())
+    return best if level == _TITLE_EXACT else None
+
+
 def _extracted_audio(zip_path: Path, extract_dir: Path) -> list[Path]:
     """The pack's audio files, extracted on first use, in natural order."""
     _ensure_extracted(zip_path, extract_dir)
@@ -801,6 +933,135 @@ _REGION_QUALIFIERS = frozenset({"uk", "us", "usa", "au", "nz", "ca"})
 _SEASON_YEAR_LOCK_GAP = 2
 
 
+# How far a catalogue's first season of a title may be dated from the year the
+# series began and still be that series. The same wobble the lock allows: air
+# year against upload year, a pilot aired the winter before.
+_SERIES_START_GAP = 2
+# A series year below this is not a year (a hand-typed "0"), and judges nothing.
+_EARLIEST_SERIES_YEAR = 1900
+# The packs opened for an episode the catalogue may file under another season
+# number: at most this many, since each is a download from a daily allowance.
+_ELSEWHERE_LIMIT = 2
+# The floors find_season's own passes use, for a numbered entry and for one
+# filed under its year alone.
+_NUMBERED_MIN_SIMILARITY = 0.3
+_YEAR_ONLY_MIN_SIMILARITY = 0.4
+# The number closing a catalogue entry's download address. Entries are numbered
+# as they are added, so the highest is the newest.
+_ENTRY_ID_RE = re.compile(r"(\d+)/?$")
+# Any season marker, whichever number it carries.
+_ANY_SEASON_MARKER_RE = re.compile(r"\b(?:s|season|series)\s*0?\d+\b", re.IGNORECASE)
+_FIRST_SEASON_MARKER_RE = re.compile(r"\b(?:s|season|series)\s*0?1\b", re.IGNORECASE)
+
+
+def _show_similarity(title_lower: str, name: str) -> Optional[float]:
+    """How well a catalogue entry's name matches a show's title, whatever
+    season it is for; None when it names a different work (a spin-off)."""
+    comparable = _BRACKET_TAG_RE.sub(" ", name)
+    comparable = _ANY_SEASON_MARKER_RE.sub(" ", comparable)
+    comparable = _RELEASE_PART_RE.sub(" ", comparable).strip().lower()
+    if _extra_title_words(title_lower, comparable):
+        return None
+    return _title_similarity(title_lower, comparable)
+
+
+def _later_production_start(
+    results: list[dict], title_lower: str, start_year: int,
+) -> Optional[int]:
+    """The year a later production of this title begins in the catalogue, when
+    the catalogue has no first season of the series asked for.
+
+    All Creatures Great and Small (1978) against a catalogue that holds only
+    the 2020 remake (2026-12-09): the remake's "Season 3 (2022)" was the only
+    season 3, so it was downloaded and aligned for every episode. A
+    production's first season is dated the year it began, so a first season
+    dated well after the series began is another production's, and what is
+    dated from then on is that production's too.
+
+    Deliberately narrow. With the series' own first season in the catalogue
+    there is no sign of a mix-up, and a second "Season 1" dated later is as
+    likely a newer narration of the same season, so nothing is judged. With no
+    first season at all there is nothing to judge by.
+    """
+    if start_year < _EARLIEST_SERIES_YEAR:
+        return None
+    first_years: list[int] = []
+    for entry in results:
+        name = entry["name"]
+        year = _release_year(name)
+        if year is None:
+            continue
+        # A first season, or the whole of a show filed under its year alone.
+        has_marker = bool(_ANY_SEASON_MARKER_RE.search(name))
+        if has_marker and not _FIRST_SEASON_MARKER_RE.search(name):
+            continue
+        similarity = _show_similarity(title_lower, name)
+        floor = 0.3 if has_marker else 0.4
+        if similarity is None or similarity < floor:
+            continue
+        first_years.append(year)
+    if not first_years:
+        return None
+    if any(abs(year - start_year) <= _SERIES_START_GAP for year in first_years):
+        return None
+    later = [year for year in first_years if year - start_year > _SERIES_START_GAP]
+    return min(later) if later else None
+
+
+def _dated_before(results: list[dict], other_start: int, start_year: int) -> list[dict]:
+    """*results* without the entries dated from another production's start on."""
+    kept = []
+    dropped = 0
+    for entry in results:
+        year = _release_year(entry["name"])
+        if year is not None and year >= other_start:
+            dropped += 1
+            continue
+        kept.append(entry)
+    if dropped:
+        # One line for the lot: a remake's six seasons are one fact, not six.
+        logger.info(
+            "Leaving out %d catalogue entr%s dated %d or later: the catalogue's first season "
+            "of this title is dated %d and this series began in %d, so they are another "
+            "production's.",
+            dropped, "y" if dropped == 1 else "ies", other_start, other_start, start_year,
+        )
+    return kept
+
+
+def _entry_id(entry: dict) -> Optional[int]:
+    """The catalogue's own number for *entry*, read from its download address; None when it has none."""
+    found = _ENTRY_ID_RE.search(str(entry.get("url", "")))
+    return int(found.group(1)) if found else None
+
+
+def _this_shows_entries(results: list[dict], title: str, series_year: str) -> list[dict]:
+    """The entries of *results* that are this show's, whatever season they are for.
+
+    The tests :func:`find_season` applies before it looks at a season's number:
+    not narrated in another language, not marked undescribed, not dated before
+    the series began, not a later production's, and named as this show and no
+    spin-off.
+    """
+    kept = [entry for entry in results if not _foreign_narration(entry["name"])]
+    kept = [entry for entry in kept if not says_undescribed(entry["name"])]
+    title_lower = title.lower()
+    start_year = int(series_year) if series_year.strip().isdigit() else None
+    if start_year is not None:
+        kept = [entry for entry in kept if (_release_year(entry["name"]) or start_year) >= start_year]
+        other_start = _later_production_start(kept, title_lower, start_year)
+        if other_start is not None:
+            kept = _dated_before(kept, other_start, start_year)
+    own = []
+    for entry in kept:
+        similarity = _show_similarity(title_lower, entry["name"])
+        numbered = bool(_ANY_SEASON_MARKER_RE.search(entry["name"]))
+        floor = _NUMBERED_MIN_SIMILARITY if numbered else _YEAR_ONLY_MIN_SIMILARITY
+        if similarity is not None and similarity >= floor:
+            own.append(entry)
+    return own
+
+
 def _release_year(name: str) -> Optional[int]:
     """The last parenthesised year in *name*, or None if it carries none.
 
@@ -893,6 +1154,12 @@ def _extra_title_words(query: str, candidate: str) -> set[str]:
     candidate_tokens = _title_tokens(candidate)
     if not query_tokens or not candidate_tokens:
         return set()
+    # The arr app's own country qualifier is no more title content in the
+    # query than in a candidate: "Heartland (2007) (CA)" asks for "Heartland",
+    # and with "ca" counted, "Murder in the Heartland" and "Heartland: Hudson"
+    # lacked a word of the query and so passed as the show itself (2026-12-09).
+    # A title that is nothing but such a word ("Us") keeps it.
+    query_tokens = (query_tokens - _REGION_QUALIFIERS) or query_tokens
     if not query_tokens < candidate_tokens:  # strict subset ⇒ candidate adds words
         return set()
     return candidate_tokens - query_tokens - _REGION_QUALIFIERS

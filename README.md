@@ -73,10 +73,11 @@ curl -sf --retry 5 --retry-all-errors --retry-delay 3 --max-time 30 \
   --data-urlencode "sonarr_episodefile_seasonnumber=$sonarr_episodefile_seasonnumber" \
   --data-urlencode "sonarr_episodefile_episodenumbers=$sonarr_episodefile_episodenumbers" \
   --data-urlencode "sonarr_episodefile_episodetitles=$sonarr_episodefile_episodetitles" \
+  --data-urlencode "sonarr_episodefile_episodeairdates=$sonarr_episodefile_episodeairdates" \
   --data-urlencode "sonarr_episodefile_path=$sonarr_episodefile_path"
 ```
 
-Sonarr and Radarr never re-run a failed Custom Script, so without the retry flags any import that lands while describarr restarts is lost. A stopped container makes the hostname fail to resolve, which plain `--retry` does not retry; `--retry-all-errors` does (curl ≥ 7.71). The episode title is optional: it lets describarr check that a donor names the episode it is describing.
+Sonarr and Radarr never re-run a failed Custom Script, so without the retry flags any import that lands while describarr restarts is lost. A stopped container makes the hostname fail to resolve, which plain `--retry` does not retry; `--retry-all-errors` does (curl ≥ 7.71). The episode title is optional: it lets describarr check that a donor names the episode it is describing. So is the air date, which tells describarr how often to look again for an episode that arrived before its description (see [Episodes that arrive before their description](#episodes-that-arrive-before-their-description)); a hook script without either line still works, and describarr asks Sonarr for them when `SONARR_URL` and `SONARR_API_KEY` are set.
 
 Create `/path/to/radarr/config/describarr-hook.sh`:
 
@@ -179,6 +180,13 @@ AudioVault distributes audio descriptions for TV shows as ZIP files containing o
 4. Runs describealaign on the video + MP3.
 5. If the score is ≥ threshold, replaces the original file in-place with the combined version.
 
+A search reads every page of AudioVault's answer (it lists 100 entries a page), so a show whose name is a common word still finds its own seasons.
+
+Two things can make a season's number point at the wrong pack, and each is looked for:
+
+- **A remake of the same name.** When the catalogue's only first season of a title is dated more than two years after the series began (the year Sonarr gives), that entry and everything dated after it belong to a later production and are left out. A show whose own first season is in the catalogue is never judged this way.
+- **A season the catalogue numbers differently.** When the pack found by number files this episode's number under another episode's title, the catalogue counts the show's seasons differently from your library. describarr then opens up to two of the show's other packs (one dated the year the episode aired, the pack AudioVault added last when the episode is recent, or one dated a year either side) and takes from them only a recording titled exactly as the episode. It is judged by the same gate as any other. This needs the episode's title and air date, so it works for Sonarr imports and for retries when Sonarr can be asked.
+
 ### Movies (Radarr)
 
 AudioVault distributes movie audio descriptions as individual MP3 files. describarr searches by title, downloads the file, and runs the same alignment + scoring step.
@@ -189,9 +197,41 @@ Downloaded season ZIPs are stored in `~/.cache/describarr/shows/<series>/` (or t
 
 ---
 
+## Episodes that arrive before their description
+
+A description usually turns up after the episode does: a season pack is added once the season has finished airing, and a weekly source posts each episode some days after it airs. So an episode nothing could describe when it was imported goes on a **watch list**, and describarr looks for it again by itself.
+
+- **What joins.** A Sonarr import, or a retry of one file, that found nothing, whose recordings were all refused, or whose alignment failed in the engine. A directory retry's misses do not join: a library's old undescribed seasons would bury the new episodes. Films are not watched.
+- **When it is looked for again.** A daily pass runs at 00:05, after the retry queue's drain. An episode that aired in the last 14 days is looked for every day, one up to 60 days old every week, and an older one every month. The pass also asks AudioVault, in one request, which entries it has added since the last pass; when one is for a show with waiting episodes, those are all looked at that night, however long they have waited. At most 60 episodes are looked at in a night, the longest unlooked-at first.
+- **What a look costs.** A look is the ordinary lookup through the ordinary gate. A recording already refused for this very file is not aligned again while the file, the engine version and the pass mark are the same, so a look that finds nothing new is a few requests and no alignment. A recording the engine failed on is remembered the same way: the failure is told once, as an error, and the list does not run into it again at every look. An engine stopped for memory is the exception, since nothing was learned about the recording; it is tried again at the next look. A retry by hand still tries everything afresh.
+- **When it leaves.** When the file is described, when the file is gone from its folder (replaced or deleted), or after `DESCRIBARR_WATCH_DAYS` days (default 365). `0` switches the list off: nothing joins it and nothing on it is looked for, and what it already holds is kept for when it is switched on again.
+- **What you hear.** The miss is told once, as *"No audio description yet. describarr will keep looking and will say when one turns up."* After that the list is silent until something changes: the description is added (told to everyone, like any other), or a recording turns up and is refused (told to the operator once, with *"describarr will keep looking for another."*). *"No audio description found."* is kept for a miss that is not being watched.
+
+`GET /watching` lists what is waiting, with when each joined and was last looked at. `GET /status?format=json` counts them as `watching`. `POST /recheck` runs the daily pass now.
+
+The list is `watch_list.json` in the cache directory. A list whose content cannot be understood is moved to `watch_list.json.unreadable` and a new one started, and one that cannot be read at all is left as it is; it is never written over.
+
+### Releases that carry their own description
+
+Some releases are posted with the description already in them (*"… with Audio Description …"*). describarr can have Sonarr fetch one for a watched episode. It needs `SONARR_URL` and `SONARR_API_KEY`, and a Sonarr custom format that marks such releases:
+
+1. In Sonarr, **Settings → Custom Formats → +**. Name it, say, `Audio Description`, and add a **Release Title** condition with the regular expression `\baudio[ ._-]+descri(?:ption|bed)\b`.
+2. Give the format a positive score in each quality profile (**Settings → Profiles**), so Sonarr prefers a described release over a plain one of the same quality when it first grabs an episode.
+3. Set `DESCRIBARR_DESCRIBED_FORMAT` to the format's name.
+
+Sonarr's own upgrades can stay off, and are better off: Sonarr judges a file by its release name, so with upgrades on it would also replace a file describarr has already described, which it cannot tell from a plain one. Instead describarr asks only on behalf of files it knows have no description. For each watched episode that aired in the last 60 days it runs Sonarr's own search (half an hour after the miss, then at 3 and 12 hours, daily for a week, and on days 10, 14, 21 and 28; just three times for a file that joined more than a week after it aired), three episodes at most every ten minutes. It has Sonarr fetch the first release Sonarr marks with the format, but only one that Sonarr's import will accept over the file in the library:
+
+- it is this episode and nothing else, in English, and Sonarr has no objection to it other than that a file already exists;
+- its quality is not lower in the show's quality profile (qualities grouped in the profile count as one, as they do to Sonarr);
+- and at the same quality it is not an earlier revision, nor lower on custom format score, than the file in the library.
+
+Sonarr downloads, imports and replaces by its own rules; describarr never touches the download client. When the copy is imported, the hook finds the description already there and everyone is told (*"Arrived with its own audio description."*). At most two copies are ever asked for one episode, and if a copy has not replaced the file after a day the operator is told, since it may be stuck in Sonarr's queue. A described release usually carries only the described mix, so the plain soundtrack goes with the file it replaces.
+
+---
+
 ## Manual retry
 
-If AudioVault didn't have an audio description when a file was imported, use the `/retry` endpoint on the running server. All retry requests return **202 Accepted immediately** — processing happens in the background and progress is visible in the container logs.
+If AudioVault didn't have an audio description when a file was imported, use the `/retry` endpoint on the running server. (An import's miss is also looked for again without being asked: see [Episodes that arrive before their description](#episodes-that-arrive-before-their-description).) All retry requests return **202 Accepted immediately** — processing happens in the background and progress is visible in the container logs.
 
 > **Base URL.** describarr publishes no host port by default (step 2), so the `http://localhost:8686` in the examples below works when you've `docker exec`'d into the container, or on a bare-metal install. From another container on the arr network, use `http://describarr:8686` instead (see the note at the end of this section).
 

@@ -150,6 +150,16 @@ def donor_episode_title(name: str) -> str:
     return title
 
 
+def is_counter(title: str) -> bool:
+    """True when *title* is only a counter ("Episode 7", "Part 2", "12"), which names no episode.
+
+    A library can title an episode that way when its real title is unknown,
+    and every season has an "Episode 7": such a title must never be what
+    picks a recording out of another season's pack.
+    """
+    return bool(_GENERIC_DONOR_RE.match((title or "").strip()))
+
+
 def _normalise(title: str) -> str:
     # "&" is the word "and", not punctuation: AudioVault writes "Phineas & Ferb
     # - ..." where Sonarr writes "Phineas and Ferb" (2026-10-16), and a title can
