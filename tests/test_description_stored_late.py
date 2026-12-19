@@ -38,6 +38,12 @@ _QUIET_SUBTITLES = (
     "1\n00:00:01,000 --> 00:00:02,000\nfirst\n\n"
     "2\n00:01:35,000 --> 00:01:36,000\nsecond\nline\n\n"
 )
+# The same two captions as a broadcast's come out: pushed sideways with spaces
+# and a tab, and one line with spaces after it.
+_PADDED_SUBTITLES = (
+    "1\n00:00:01,000 --> 00:00:02,000\n      first  \n\tand wide\n\n"
+    "2\n00:01:35,000 --> 00:01:36,000\n   second\n line\n\n"
+)
 _ENGINE_INTERLEAVE_WINDOW_US = "30000000"
 
 
@@ -49,11 +55,12 @@ def _run(*arguments):
 _DELIMITED_PICTURE = ["-c:v", "libx264", "-x264-params", "aud=1", "-pix_fmt", "yuv420p"]
 
 
-def _source(tmp_path, subtitles=True, attachments=False, delimiters=False):
+def _source(tmp_path, subtitles=True, attachments=False, delimiters=False, captions=_QUIET_SUBTITLES):
     """A small video with its own English sound and, with *subtitles*, a
-    subtitle track that is quiet for a minute and a half. With *attachments*
-    it carries a font and a cover picture, as a release with styled subtitles
-    does. With *delimiters* its picture is a Blu-ray's kind of H.264."""
+    subtitle track that is quiet for a minute and a half and says *captions*.
+    With *attachments* it carries a font and a cover picture, as a release
+    with styled subtitles does. With *delimiters* its picture is a Blu-ray's
+    kind of H.264."""
     path = tmp_path / f"source-{subtitles}-{attachments}-{delimiters}.mkv"
     inputs = ["-f", "lavfi", "-i", f"testsrc=duration={_SECONDS}:size=64x48:rate=10",
               "-f", "lavfi", "-i", f"sine=frequency=440:duration={_SECONDS}"]
@@ -61,7 +68,7 @@ def _source(tmp_path, subtitles=True, attachments=False, delimiters=False):
     codecs = [*picture, "-c:a", "aac", "-b:a", "64k", "-metadata:s:a:0", "language=eng"]
     if subtitles:
         cues = tmp_path / "quiet.srt"
-        cues.write_text(_QUIET_SUBTITLES)
+        cues.write_text(captions)
         inputs += ["-i", str(cues)]
         # Copied, not encoded, so the two-line caption keeps its bare LF, as
         # many releases have it; mkvmerge rewrites that break as CR LF.
@@ -281,6 +288,34 @@ def test_a_line_break_mkvmerge_rewrites_in_a_caption_is_not_a_change(late_output
     if sizes == [5, 11]:
         pytest.skip("this mkvmerge left the line break as it was")
     assert sizes == [5, 12]
+
+
+def _caption_lines(path):
+    """The first subtitle track's captions as the file holds them, end to
+    end, cut into lines at either kind of line break."""
+    answer = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:s:0", "-c", "copy", "-f", "data", "-"],
+        capture_output=True, check=True)
+    return answer.stdout.replace(b"\r\n", b"\n").split(b"\n")
+
+
+def test_the_spaces_around_a_captions_lines_survive_the_rebuild(tmp_path):
+    # Left to itself mkvmerge takes the spaces and tabs off both ends of every
+    # line, which the comparison rightly calls a change: 29 library files
+    # were refused for it on 2026-12-19, their captions padded like these.
+    source = _source(tmp_path, captions=_PADDED_SUBTITLES)
+    output = _engine_output(tmp_path, source)
+    if _lag(output) < 30:
+        pytest.skip("this ffmpeg stored the description in step, so there is no fault to rebuild")
+    lines_before = _caption_lines(output)
+    assert lines_before == [b"      first  ", b"\tand wide   second", b" line"]
+
+    lag = interleave.store_description_beside_picture(
+        output, lambda candidate: aligner._validate_media_output(source, candidate))
+
+    assert lag < interleave._REBUILD_ABOVE_SECONDS
+    assert _lag(output) < interleave._REBUILD_ABOVE_SECONDS
+    assert _caption_lines(output) == lines_before
 
 
 def test_a_file_muxed_in_step_is_left_alone(tmp_path, monkeypatch):

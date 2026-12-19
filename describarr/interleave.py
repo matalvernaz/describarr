@@ -153,6 +153,12 @@ _TEXT_CAPTIONS = ("subrip", "ass", "ssa", "webvtt", "text")
 # five such tracks). So a track of these that differs only in its lengths is
 # looked at again: a length may be missing from the copy, never different.
 _SELF_TIMED_CAPTIONS = ("hdmv_pgs_subtitle",)
+# Left to itself mkvmerge also takes the spaces and tabs off both ends of every
+# line of a text caption, and captions made from a broadcast's are pushed
+# sideways with exactly those (measured: 10,768 captions of 29 files, most of
+# them Family Guy seasons 19 to 21, each rebuilt copy refused for it). That is
+# the caption's own text, so it is not set aside: mkvmerge is told to keep it.
+_KEEP_CAPTION_SPACES = ("--engage", "keep_whitespaces_in_text_subtitles")
 # The hash of a packet's bytes as ffprobe writes it.
 _PACKET_HASH = re.compile(r"CRC32:[0-9a-fA-F]{8}")
 # The rebuilt copy is written beside the output under this name until it is checked.
@@ -780,6 +786,7 @@ def _rebuilt_copy(path: Path, description: int, streams: list[dict]) -> Optional
     rebuilt = path.with_name(_REBUILT_PREFIX + path.name)
     cmd = [
         "mkvmerge", "-o", str(rebuilt),
+        *_KEEP_CAPTION_SPACES,
         "--track-order", ",".join(order),
         "--audio-tracks", str(description_id),
         "--no-video", "--no-subtitles", "--no-attachments", "--no-chapters", "--no-global-tags",
