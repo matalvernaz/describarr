@@ -22,6 +22,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      # The tests that mux real files skip without these.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg mkvtoolnix
       - run: python -m pip install pytest
       - run: python -m pytest -q tests
 

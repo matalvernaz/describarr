@@ -32,7 +32,9 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+
+from . import interleave
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +171,7 @@ class AlignResult:
     """
 
     __slots__ = ("output", "report", "failure_reason", "returncode", "aligned_english",
-                 "diagnostic")
+                 "diagnostic", "output_checks")
 
     def __init__(
         self,
@@ -179,6 +181,7 @@ class AlignResult:
         returncode: Optional[int] = None,
         aligned_english: Optional[bool] = None,
         diagnostic: Optional[dict] = None,
+        output_checks: Optional[Callable[[Path], bool]] = None,
     ) -> None:
         self.output = output
         self.report = report
@@ -192,6 +195,9 @@ class AlignResult:
         # same probe that chose it (see primary_audio_is_english); None when
         # not known, and the caller probes for itself.
         self.aligned_english = aligned_english
+        # The checks *output* passed, for asking the same of a rebuilt copy of
+        # it (see store_description_beside_picture). None when no run made it.
+        self.output_checks = output_checks
 
 
 def run(
@@ -318,8 +324,11 @@ def run(
         _cleanup_run_dir(run_output_dir)
         return AlignResult(None, None, EngineFailure("describealign produced no output file"))
 
-    if not _validate_media_output(video_path, output, ad_default=ad_default,
-                                  reference_stream=audio_stream or 0):
+    def passes_output_checks(candidate: Path) -> bool:
+        return _validate_media_output(video_path, candidate, ad_default=ad_default,
+                                      reference_stream=audio_stream or 0)
+
+    if not passes_output_checks(output):
         # The output is structurally broken — refuse to publish it.
         _cleanup_run_dir(run_output_dir)
         return AlignResult(None, None, EngineFailure(OUTPUT_VALIDATION_FAILED))
@@ -328,7 +337,28 @@ def run(
     # NOTE: caller is responsible for cleaning up `output` (and its parent
     # run dir) after copying. We can't blow away the run dir here without
     # making the caller copy first; that contract is documented in workflow.
-    return AlignResult(output=output, report=report, aligned_english=aligned_english)
+    return AlignResult(output=output, report=report, aligned_english=aligned_english,
+                       output_checks=passes_output_checks)
+
+
+def store_description_beside_picture(result: AlignResult) -> Optional[float]:
+    """Have the description in *result*'s output stored beside the picture it
+    belongs to, for a file that is about to be published.
+
+    The engine's mux can leave it stored minutes behind (see interleave.py),
+    which stalls a player that streams the file. A rebuilt copy takes the
+    output's place only if it passes the checks the output itself passed.
+    Returns how late the description is stored afterwards, in seconds, or None
+    when that was not measured. This makes a good file better and never fails:
+    whatever goes wrong, the output is left as the run made it.
+    """
+    if result.output is None or result.output_checks is None:
+        return None
+    try:
+        return interleave.store_description_beside_picture(result.output, result.output_checks)
+    except Exception:
+        logger.exception("Could not see to where the description is stored in %s.", result.output.name)
+        return None
 
 
 def _engine_timeout(video_duration: Optional[float]) -> int:
