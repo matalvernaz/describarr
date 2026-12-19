@@ -974,8 +974,8 @@ class _CannedRead:
         self.killed = True
 
 
-def _line(stream, time, extra="", digest="CRC32:0a1b2c3d", size="size=280,"):
-    return f"stream_index={stream},pts_time={time},duration_time=0.100000,{size}data_hash={digest}{extra}\n"
+def _line(stream, time, extra="", digest="CRC32:0a1b2c3d", size="size=280,", length="0.100000"):
+    return f"stream_index={stream},pts_time={time},duration_time={length},{size}data_hash={digest}{extra}\n"
 
 
 # A packet's side data, as some ffprobe versions add it to the packet's own line.
@@ -1166,3 +1166,122 @@ def test_a_result_no_run_made_is_not_read(tmp_path, monkeypatch):
     result = aligner.AlignResult(tmp_path / "ad_film.mkv", None)
     assert aligner.store_description_beside_picture(result) is None
     assert reads == []
+
+
+# ── picture captions that come back without their lengths ────────────────────
+
+# Four packets of a Blu-ray's picture captions as ffprobe read them from an
+# engine file (The Super Mario Galaxy Movie's remux): a picture, the packet
+# that clears it, and again. Each: its time, the length ffmpeg's muxer gave
+# it, its size and the hash of its bytes.
+_PICTURE_CAPTIONS = [
+    ("17.901000", "1.501000", 4684, "CRC32:5d1f0a01"), ("19.403000", "0.021000", 30, "CRC32:5d1f0a02"),
+    ("19.486000", "1.292000", 13131, "CRC32:5d1f0a03"), ("20.779000", "0.021000", 30, "CRC32:5d1f0a04"),
+]
+_PICTURE_CAPTION_STREAM = {"index": 2, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"}
+_TEXT_CAPTION_STREAM = {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"}
+
+
+def _captions_with(lengths=None, times=None, digests=None):
+    """``_PICTURE_CAPTIONS`` with other *lengths*, *times* or *digests*, each
+    a list with None where the packet keeps its own."""
+    captions = []
+    for number, (time, length, size, digest) in enumerate(_PICTURE_CAPTIONS):
+        captions.append((
+            (times[number] if times else None) or time,
+            (lengths[number] if lengths else None) or length,
+            size,
+            (digests[number] if digests else None) or digest,
+        ))
+    return captions
+
+
+_NO_LENGTHS = ["N/A", "N/A", "N/A", "N/A"]
+
+
+def _read_of(monkeypatch, tmp_path, captions, late):
+    """What ``measure`` makes of ffprobe's read of a file with a description
+    (stream 0), a picture (stream 1) and *captions* (stream 2): stored 40 s
+    behind the picture as the engine leaves it with *late*, beside it as a
+    rebuilt copy has it without."""
+    description = [_line(0, "0.000000")]
+    picture = [_line(1, "0.000000"), _line(1, "20.000000"), _line(1, "40.000000")]
+    theirs = [_line(2, time, digest=digest, size=f"size={size},", length=length) for time, length, size, digest in captions]
+    lines = picture + theirs + description if late else description + picture + theirs
+    with monkeypatch.context() as patch:
+        patch.setattr(interleave.subprocess, "Popen", lambda *arguments, **keywords: _CannedRead(lines))
+        return interleave.measure(tmp_path / "ad_film.mkv", 0, [0, 1])
+
+
+def test_picture_captions_that_come_back_without_their_lengths_are_the_same_captions(tmp_path, monkeypatch):
+    before = _read_of(monkeypatch, tmp_path, _PICTURE_CAPTIONS, late=True)
+    after = _read_of(monkeypatch, tmp_path, _captions_with(lengths=_NO_LENGTHS), late=False)
+    assert before.lag == pytest.approx(40.0) and after.lag == 0.0
+    assert interleave.changed_streams(before, after) == {2: "lengths"}
+    assert interleave.same_but_for_lost_lengths(before, after, _PICTURE_CAPTION_STREAM)
+
+
+def test_a_copy_may_keep_some_lengths_and_leave_others_out(tmp_path, monkeypatch):
+    before = _read_of(monkeypatch, tmp_path, _PICTURE_CAPTIONS, late=True)
+    after = _read_of(monkeypatch, tmp_path, _captions_with(lengths=[None, "N/A", "N/A", "N/A"]), late=False)
+    assert interleave.changed_streams(before, after) == {2: "lengths"}
+    assert interleave.same_but_for_lost_lengths(before, after, _PICTURE_CAPTION_STREAM)
+
+
+@pytest.mark.parametrize("engine, rebuilt, stream", [
+    # A length that is given, and is not the one the packet had.
+    (_PICTURE_CAPTIONS, _captions_with(lengths=["2.501000", "N/A", "N/A", "N/A"]), _PICTURE_CAPTION_STREAM),
+    # A length where the engine's file gave none.
+    (_captions_with(lengths=[None, "N/A", None, None]), _captions_with(lengths=["N/A", "0.021000", "N/A", "N/A"]), _PICTURE_CAPTION_STREAM),
+    # The bytes of one caption changed as well.
+    (_PICTURE_CAPTIONS, _captions_with(lengths=_NO_LENGTHS, digests=[None, None, "CRC32:00000bad", None]), _PICTURE_CAPTION_STREAM),
+    # Text captions: a line of text has no other end than its length.
+    (_PICTURE_CAPTIONS, _captions_with(lengths=_NO_LENGTHS), _TEXT_CAPTION_STREAM),
+])
+def test_only_a_missing_length_of_a_picture_caption_is_set_aside(tmp_path, monkeypatch, engine, rebuilt, stream):
+    before = _read_of(monkeypatch, tmp_path, engine, late=True)
+    after = _read_of(monkeypatch, tmp_path, rebuilt, late=False)
+    assert interleave.changed_streams(before, after) == {2: "lengths"}
+    assert not interleave.same_but_for_lost_lengths(before, after, stream)
+
+
+def test_lengths_that_cannot_be_compared_are_not_called_missing(tmp_path, monkeypatch):
+    before = _read_of(monkeypatch, tmp_path, _PICTURE_CAPTIONS, late=True)
+    after = _read_of(monkeypatch, tmp_path, _captions_with(lengths=_NO_LENGTHS), late=False)
+    del after.lengths[2]
+    assert not interleave.same_but_for_lost_lengths(before, after, _PICTURE_CAPTION_STREAM)
+
+
+def _why_not(monkeypatch, tmp_path, before, after, captions):
+    """What the step decides about a rebuilt copy read as *after*, of an
+    engine file read as *before* whose third stream is *captions*."""
+    streams = [
+        {"index": 0, "codec_type": "audio", "codec_name": "mp3"},
+        {"index": 1, "codec_type": "video", "codec_name": "h264"},
+        captions,
+    ]
+    monkeypatch.setattr(interleave, "_streams", lambda path: streams)
+    monkeypatch.setattr(interleave, "measure", lambda *arguments: after)
+    reason, layout = interleave._why_not_used(
+        tmp_path / "ad_film.mkv", tmp_path / ".rebuilding.ad_film.mkv", before, streams, lambda candidate: True)
+    assert layout is after
+    return reason
+
+
+def test_a_copy_whose_picture_captions_lost_their_lengths_is_used(tmp_path, monkeypatch):
+    before = _read_of(monkeypatch, tmp_path, _PICTURE_CAPTIONS, late=True)
+    after = _read_of(monkeypatch, tmp_path, _captions_with(lengths=_NO_LENGTHS), late=False)
+    assert _why_not(monkeypatch, tmp_path, before, after, _PICTURE_CAPTION_STREAM) is None
+
+
+def test_a_copy_whose_text_captions_lost_their_lengths_is_not_used(tmp_path, monkeypatch):
+    before = _read_of(monkeypatch, tmp_path, _PICTURE_CAPTIONS, late=True)
+    after = _read_of(monkeypatch, tmp_path, _captions_with(lengths=_NO_LENGTHS), late=False)
+    assert _why_not(monkeypatch, tmp_path, before, after, _TEXT_CAPTION_STREAM) == "the rebuild changed the lengths of stream 2"
+
+
+def test_missing_lengths_do_not_excuse_picture_captions_that_moved(tmp_path, monkeypatch):
+    before = _read_of(monkeypatch, tmp_path, _PICTURE_CAPTIONS, late=True)
+    moved = _captions_with(lengths=_NO_LENGTHS, times=["18.601000", None, None, None])
+    after = _read_of(monkeypatch, tmp_path, moved, late=False)
+    assert _why_not(monkeypatch, tmp_path, before, after, _PICTURE_CAPTION_STREAM) == "the rebuild changed the times of stream 2"
