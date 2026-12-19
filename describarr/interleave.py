@@ -145,6 +145,14 @@ _HVCC_FIRST_LIST_AT = 23
 # compared again, caption by caption, with every CR LF read as LF and closing
 # zero bytes left off in both files.
 _TEXT_CAPTIONS = ("subrip", "ass", "ssa", "webvtt", "text")
+# A Blu-ray's captions are pictures, and each one stays up until a later packet
+# of the track clears or replaces it: the track times itself. The length the
+# container gives each packet only repeats that, and players do not read it.
+# ffmpeg's muxer writes those lengths and mkvmerge v82 leaves every one of
+# them out (v92 keeps them; measured on The Super Mario Galaxy Movie's remux,
+# five such tracks). So a track of these that differs only in its lengths is
+# looked at again: a length may be missing from the copy, never different.
+_SELF_TIMED_CAPTIONS = ("hdmv_pgs_subtitle",)
 # The hash of a packet's bytes as ffprobe writes it.
 _PACKET_HASH = re.compile(r"CRC32:[0-9a-fA-F]{8}")
 # The rebuilt copy is written beside the output under this name until it is checked.
@@ -333,6 +341,26 @@ def changed_streams(before: Layout, after: Layout) -> dict[int, str]:
         elif before.content.get(index) != after.content.get(index):
             changed[index] = "bytes"
     return changed
+
+
+def same_but_for_lost_lengths(before: Layout, after: Layout, stream: dict) -> bool:
+    """Whether *stream*, whose packets are at the same times in *after* as in
+    *before*, is a track of captions that time themselves (see
+    ``_SELF_TIMED_CAPTIONS``) holding the same bytes, with nothing changed but
+    packets no longer being given a length. A length that is given must be
+    the one the packet had."""
+    if stream.get("codec_name") not in _SELF_TIMED_CAPTIONS:
+        return False
+    index = stream.get("index")
+    if before.content.get(index) != after.content.get(index):
+        return False
+    lengths, kept = before.lengths.get(index, ()), after.lengths.get(index, ())
+    if len(kept) != len(lengths):
+        return False
+    for was, now in zip(lengths, kept):
+        if not math.isnan(now) and not abs(was - now) <= _TIME_TOLERANCE_SECONDS:
+            return False
+    return True
 
 
 def _picture_without_delimiters(path: Path, index: int, bitstream_filter: str) -> Optional[str]:
@@ -873,6 +901,14 @@ def _why_not_used(output: Path, rebuilt: Path, before: Layout, streams: list[dic
         return f"the rebuild changed the packet count of streams {changed}", after
     # And the same packets, at the same times: only where they are stored may change.
     changed = changed_streams(before, after)
+    # Captions that time themselves may come back without the lengths the
+    # container gave their packets.
+    for stream in streams:
+        index = stream.get("index")
+        if changed.get(index) == "lengths" and same_but_for_lost_lengths(before, after, stream):
+            logger.info("Stream %d of %s differs from the rebuilt copy only in that its captions' packets are given no length.",
+                        index, output.name)
+            del changed[index]
     # Some differences in a stream's bytes are mkvmerge's own and harmless:
     # how a caption's line breaks and end are written, and what stands around
     # a picture (delimiters, copies of the track's header). Those are looked
