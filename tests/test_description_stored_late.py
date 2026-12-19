@@ -495,11 +495,11 @@ def test_a_caption_that_stays_up_longer_is_told_apart(tmp_path):
     assert interleave.changed_streams(short, long) == {2: "lengths"}
 
 
-def _captioned(tmp_path, name, words, encode=False, then=None, styled=False):
+def _captioned(tmp_path, name, words, then=None, styled=False):
     """The same few seconds of sound and picture with one caption saying
     *words* and, with *then*, a second saying that. Stream 2 is the captions.
-    Copied in, a caption keeps the bare LF between its lines; with *encode*,
-    ffmpeg writes that break as CR LF. With *styled* the captions are ASS."""
+    Copied in, a caption keeps the bare LF between its lines. With *styled*
+    the captions are ASS."""
     base = tmp_path / "captioned-base.mkv"
     if not base.exists():
         _run("-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-f", "lavfi", "-i", "testsrc=duration=6:size=64x48:rate=10",
@@ -508,8 +508,21 @@ def _captioned(tmp_path, name, words, encode=False, then=None, styled=False):
     second = f"2\n00:00:03,000 --> 00:00:04,000\n{then}\n\n" if then else ""
     cues.write_text(f"1\n00:00:01,000 --> 00:00:02,000\n{words}\n\n{second}")
     path = tmp_path / f"{name}.mkv"
-    captions = "ass" if styled else "srt" if encode else "copy"
+    captions = "ass" if styled else "copy"
     _run("-i", str(base), "-i", str(cues), "-map", "0", "-map", "1", "-c", "copy", "-c:s", captions, str(path))
+    return path
+
+
+def _line_break_rewritten(tmp_path, name, words):
+    """The file ``_captioned`` makes for *words*, with the line break inside
+    the caption written as CR LF, as mkvmerge writes it. Which break ffmpeg
+    writes when it encodes a caption depends on its version, so a spare
+    letter in front of the break is swapped for the CR in the file itself."""
+    spare = words.replace("\n", "~\n")
+    data = _captioned(tmp_path, f"{name}-spare", spare).read_bytes()
+    assert data.count(spare.encode()) == 1
+    path = tmp_path / f"{name}.mkv"
+    path.write_bytes(data.replace(spare.encode(), words.replace("\n", "\r\n").encode()))
     return path
 
 
@@ -535,7 +548,7 @@ def test_words_moved_from_one_caption_to_the_next_are_told_apart(tmp_path):
 
 def test_a_caption_that_differs_only_in_its_line_break_is_the_same_caption(tmp_path):
     bare = _captioned(tmp_path, "bare", "second\nline")
-    rewritten = _captioned(tmp_path, "rewritten", "second\nline", encode=True)
+    rewritten = _line_break_rewritten(tmp_path, "rewritten", "second\nline")
     assert (_packet_sizes(bare, "s:0"), _packet_sizes(rewritten, "s:0")) == ([11], [12])
     assert interleave.changed_streams(_read(bare), _read(rewritten)) == {2: "bytes"}
     assert _same_but_for_line_breaks(bare, rewritten) == {2}
@@ -546,7 +559,8 @@ def test_only_text_captions_have_their_line_breaks_set_aside(tmp_path):
     # In a subtitle made of pictures those two bytes are part of a picture,
     # so a stream that is not text is never called the same on this ground.
     bare = _captioned(tmp_path, "bare", "second\nline")
-    rewritten = _captioned(tmp_path, "rewritten", "second\nline", encode=True)
+    rewritten = _line_break_rewritten(tmp_path, "rewritten", "second\nline")
+    assert _same_but_for_line_breaks(bare, rewritten) == {2}
     as_pictures = [dict(stream, codec_name="hdmv_pgs_subtitle") if stream["index"] == 2 else stream
                    for stream in interleave._streams(bare)]
     assert interleave.same_but_for_line_breaks(bare, _read(bare), rewritten, _read(rewritten), as_pictures) == set()
