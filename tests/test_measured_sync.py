@@ -218,7 +218,7 @@ def _wobbly(picture=2540.):
 
 
 def _keep(monkeypatch, tmp_path, *, segments, measurement, donor="08 Turmoil.mp3", title="Turmoil",
-          similarity=32.0, picture=2540., english=True):
+          similarity=32.0, picture=2540., english=True, description_lag=None):
     config = Config(email="e", password="p", cache_dir=tmp_path / "cache")
     config.min_score = 60.0
     video = tmp_path / "Law.and.Order.Special.Victims.Unit.S11E08.Turmoil.1080p.AMZN.WEB-DL.mkv"
@@ -242,6 +242,13 @@ def _keep(monkeypatch, tmp_path, *, segments, measurement, donor="08 Turmoil.mp3
     published = []
     monkeypatch.setattr(workflow, "align",
                         lambda *a, **k: AlignResult(combined, report, None, returncode=0, aligned_english=english))
+    # Where the description is stored is asked only of a file that is about to be published.
+    asked = []
+
+    def stored(result):
+        asked.append(result.output)
+        return description_lag
+    monkeypatch.setattr(workflow, "store_description_beside_picture", stored)
     monkeypatch.setattr(workflow, "_publish_in_place", lambda *a, **k: published.append(a))
     monkeypatch.setattr(workflow, "_cleanup_combined", lambda c: None)
     monkeypatch.setattr(workflow, "_audio_duration", lambda p: picture)
@@ -250,6 +257,8 @@ def _keep(monkeypatch, tmp_path, *, segments, measurement, donor="08 Turmoil.mp3
                                           episode_title=title, series_title="Law & Order: Special Victims Unit",
                                           source="AudioVault")
     decision = json.loads((config.cache_dir / "decisions.json").read_text())[-1]
+    decision["asked_where_the_description_is_stored"] = asked == [combined]
+    assert asked in ([], [combined])
     return ok, reason, published, decision
 
 
@@ -265,6 +274,28 @@ def test_a_wobbly_recording_measured_in_sync_publishes(monkeypatch, tmp_path):
     assert decision["sync_confirmed"] == 56.9 and decision["sync_within"] == 94.0 and decision["sync_over"] == 0.32
     assert decision["sync_anchored"] == 63.1 and decision["passthrough"] is False
     assert decision["refined_bent"] == 85 and decision["refined_max_ms"] == 265.1
+
+
+@pytest.mark.parametrize("measured_lag, recorded", [(63.1234, 63.12), (0.2249, 0.22), (None, None)])
+def test_the_record_says_how_late_the_description_is_stored(monkeypatch, tmp_path, measured_lag, recorded):
+    # Seconds behind the picture in the published file (interleave.py); None for one not measured.
+    ok, reason, _, decision = _keep(monkeypatch, tmp_path, segments=_wobbly(), measurement=MEASURED_TURMOIL,
+                                    description_lag=measured_lag)
+    assert ok and decision["asked_where_the_description_is_stored"]
+    assert decision["description_lag"] == recorded
+    # One that stays late is said so where the success is announced; one in step is not mentioned.
+    told = "behind the picture" in (reason or "")
+    assert told is (measured_lag is not None and measured_lag > 1)
+    if told:
+        assert "stored 63 s behind the picture" in reason
+
+
+def test_a_refused_recordings_file_is_never_read_for_it(monkeypatch, tmp_path):
+    ok, _, published, decision = _keep(monkeypatch, tmp_path, segments=_wobbly(), measurement=None,
+                                       description_lag=63.0)
+    assert not ok and not published
+    assert decision["asked_where_the_description_is_stored"] is False
+    assert decision["description_lag"] is None
 
 
 def test_the_same_map_without_a_measurement_is_refused_as_before(monkeypatch, tmp_path):

@@ -2,7 +2,9 @@ FROM python:3.15-slim
 
 # tzdata lets the TZ env var resolve to a real zone (the slim base is UTC-only),
 # so the daily-limit reset and the midnight drain run on local time, not UTC.
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg git tzdata \
+# mkvtoolnix supplies mkvmerge, which rebuilds an output whose description
+# track the engine's mux stored behind the picture (describarr/interleave.py).
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg git mkvtoolnix tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

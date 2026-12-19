@@ -29,7 +29,7 @@ from typing import Optional
 
 import requests
 
-from . import notify
+from . import interleave, notify
 from .aligner import (
     engine_replaces_rate,
     _read_metrics,
@@ -38,6 +38,7 @@ from .aligner import (
     EngineFailure,
     described_seconds,
     run as align,
+    store_description_beside_picture,
     parse_score,
     content_score,
     slope_stability,
@@ -2019,7 +2020,8 @@ def _align_and_keep(
     compared with the donor's name the same way, for the measured-sync rescue.
 
     Returns ``(published, reason)``. On success *reason* is None or an
-    informational note (see :func:`_undescribed_note`); on failure it is a
+    informational note (see :func:`_undescribed_note` and
+    :func:`interleave.late_note`); on failure it is a
     human-readable cause (the engine's mismatch diagnosis or the rescue-gate
     rejection detail) for the operator notification. Every attempt is
     recorded in the decision log so the accept/reject judgment is auditable.
@@ -2249,6 +2251,12 @@ def _align_and_keep(
         "passthrough": measured["passthrough"] if measured else None,
         "refined_bent": measured["bent"] if measured else None,
         "refined_max_ms": measured["max_correction_ms"] if measured else None,
+        # Seconds the description track is stored behind the picture in the
+        # published file (see interleave.py). A fraction of a second is in
+        # step; more means the rebuild could not be done and a streaming
+        # player may stall. None when it was not measured: an MP4, or a
+        # recording that was refused, whose file is never read for it.
+        "description_lag": None,
     }
     # With the length unread the picture is at least the map's extent, so the
     # line is drawn there too (a note is not required: holes make none).
@@ -2292,6 +2300,13 @@ def _align_and_keep(
         )
         return False, _Scored(decision_detail, score)
     logger.info("Accepting %s via %s path — %s", video_path.name, accept_path, decision_detail)
+    # Only now, for a file that is going to be published: the read is a pass
+    # over the whole file, and the rebuild writes a second copy of it.
+    description_lag = store_description_beside_picture(result)
+    gate["description_lag"] = None if description_lag is None else round(description_lag, 2)
+    stored_late = interleave.late_note(description_lag)
+    if stored_late:
+        note = f"{note}; {stored_late}" if note else stored_late
     if note:
         logger.warning("%s: %s", video_path.name, note)
     else:
