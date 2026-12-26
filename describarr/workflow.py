@@ -575,28 +575,8 @@ def _look_for_episode(
         found["episode_title"], found["air_date"] = title, air_date if air_year else ""
     tried: set[str] = set()
 
-    search_title = _strip_title_qualifiers(series_title)
-    stripped_note = f" (searched as {search_title!r})" if search_title != series_title else ""
-    # An empty AudioVault result is not the end of the search: extra sources
-    # are tried below and a show AudioVault has never heard of is exactly the
-    # case a private provider exists to cover. Returning here skipped them.
-    results = client.search_shows(search_title)
-    candidates: list[dict] = []
     year = series_year or _year_suffix(series_title)
-    if not results:
-        logger.warning(
-            "AudioVault has no results for show: %r%s", series_title, stripped_note
-        )
-    else:
-        candidates = find_season(results, series_title, season, year, air_year)
-        if not candidates:
-            logger.warning("No season %d entry found for %r.", season, series_title)
-    if not candidates:
-        candidates, segment_results = _season_by_title_segments(
-            client, search_title, series_title, season, year, air_year,
-        )
-        if candidates:
-            results = segment_results
+    candidates, results = _season_candidates(client, series_title, season, all_episodes, year, air_year)
 
     # Season zips are cached by download URL so we only fetch each season once.
     # Each candidate gets its own extract subdirectory so different zips don't
@@ -809,9 +789,44 @@ def _look_for_episode(
     return False, _as_refusal(reasons.reported, refused_from, same_from, nearby_refused)
 
 
+def _season_candidates(
+    client: AudioVaultClient, series_title: str, season: int,
+    episodes: list[int], year: str, air_year: Optional[int],
+) -> tuple[list[dict], list[dict]]:
+    """The catalogue entries to walk for *episodes* of *season*, best first,
+    and the search results they were found among.
+
+    An entry of one episode alone ("Harry Potter S01E01 The Boy WhoLived",
+    2026-12-25) is offered only for a file of that one episode: a double
+    episode needs both halves.
+
+    Nothing found here is not the end of the search: extra sources are tried
+    after, and a show AudioVault has never heard of is exactly the case a
+    private provider exists to cover.
+    """
+    lone_episode = episodes[0] if len(episodes) == 1 else None
+    search_title = _strip_title_qualifiers(series_title)
+    results = client.search_shows(search_title)
+    candidates: list[dict] = []
+    if not results:
+        stripped_note = f" (searched as {search_title!r})" if search_title != series_title else ""
+        logger.warning("AudioVault has no results for show: %r%s", series_title, stripped_note)
+    else:
+        candidates = find_season(results, series_title, season, year, air_year, lone_episode)
+        if not candidates:
+            logger.warning("No season %d entry found for %r.", season, series_title)
+    if not candidates:
+        candidates, segment_results = _season_by_title_segments(
+            client, series_title, season, year, air_year, lone_episode,
+        )
+        if candidates:
+            results = segment_results
+    return candidates, results
+
+
 def _season_by_title_segments(
-    client: AudioVaultClient, search_title: str, series_title: str, season: int, year: str,
-    air_year: Optional[int] = None,
+    client: AudioVaultClient, series_title: str, season: int, year: str,
+    air_year: Optional[int] = None, episode: Optional[int] = None,
 ) -> tuple[list[dict], list[dict]]:
     """The season's catalogue entries found by searching the title's own parts,
     and the search results they were found among (the show's other entries,
@@ -827,11 +842,12 @@ def _season_by_title_segments(
     only once the title's own search has found no entry for the season, so a
     show the search answers costs no further request.
     """
+    search_title = _strip_title_qualifiers(series_title)
     for segment in search_segments(search_title):
         results = [r for r in client.search_shows(segment) if names_whole_title(search_title, r["name"])]
         if not results:
             continue
-        candidates = find_season(results, series_title, season, year, air_year)
+        candidates = find_season(results, series_title, season, year, air_year, episode)
         if candidates:
             logger.info("Season %d of %r found by searching %r.", season, series_title, segment)
             return candidates, results
@@ -2936,7 +2952,9 @@ def _resolve_audio_total(
         )
         if live > 0:
             return live
-    if zip_path is not None and zip_path.exists():
+    # An entry of one episode downloads as the recording itself, not a zip:
+    # there is no season to count, and reading it as a zip only warned.
+    if zip_path is not None and zip_path.suffix.lower() not in _AUDIO_EXTS and zip_path.exists():
         try:
             with zipfile.ZipFile(zip_path) as zf:
                 return sum(

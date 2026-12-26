@@ -59,6 +59,35 @@ _BRACKET_TAG_RE = re.compile(r"\s*\[[^\]]*\]\s*")
 _DESCRIPTION_LANG_RE = re.compile(r"\[\s*(\w+)\s+description\s*\]", re.IGNORECASE)
 _ALLOWED_DESCRIPTION_LANGS = frozenset({"new", "old", "english"})
 
+# A catalogue entry can hold one episode alone, named as the show, the
+# episode's code and its title: "Harry Potter S01E01 The Boy WhoLived"
+# (AudioVault, 2026-12-25). The code and everything after it are the
+# episode's, never the show's, and were read as a spin-off's extra words.
+_EPISODE_CODE_RE = re.compile(r"\bs\d+\s*e\d+\b.*$", re.IGNORECASE)
+# The "E01" an episode's code adds to a season marker's "S01".
+_EPISODE_OF_SEASON = r"(?:\s*e\d+)?"
+
+
+def _season_patterns(season: int, episode: Optional[int] = None) -> list[re.Pattern]:
+    """The ways a catalogue entry's name says it holds *season*, or *episode* of it alone.
+
+    Word boundaries, since a plain substring found "season 1" inside "Season
+    10" and "s1" inside "s10" and sent a season 1 file to a season 10 pack.
+    The ``0?`` takes "Season 1" and "Season 01" alike. An entry of one
+    episode names it only when *episode* is given: it holds nothing for any
+    other episode, and a download of it would be wasted. Its pattern runs to
+    the end of the name, so taking the marker out takes the episode's title
+    with it.
+    """
+    patterns = [
+        re.compile(rf"\bseason\s*0?{season}\b", re.IGNORECASE),
+        re.compile(rf"\bseries\s*0?{season}\b", re.IGNORECASE),
+        re.compile(rf"\bs0?{season}\b", re.IGNORECASE),
+    ]
+    if episode is not None:
+        patterns.append(re.compile(rf"\bs0?{season}\s*e0?{episode}\b.*$", re.IGNORECASE))
+    return patterns
+
 
 def _foreign_narration(name: str) -> bool:
     """True when *name* carries a non-English narration-language tag."""
@@ -99,7 +128,7 @@ def _described_entries(results: list[dict]) -> list[dict]:
 
 def find_season(
     results: list[dict], title: str, season: int, series_year: str = "",
-    air_year: Optional[int] = None,
+    air_year: Optional[int] = None, episode: Optional[int] = None,
 ) -> list[dict]:
     """
     Return all results from *results* that plausibly match *title* and *season*,
@@ -135,21 +164,14 @@ def find_season(
     out by three (Family Guy's season 4, aired 2005, is filed as 2002, and it
     is the right pack), which is as far as another numbering's season sits.
 
+    *episode* is the one episode the caller's file holds, for an entry of that
+    episode alone ("Harry Potter S01E01 The Boy WhoLived"). Without it, as for
+    a double episode that needs both halves, no such entry is offered.
+
     The caller should try each candidate in order, stopping on the first that
     aligns above the score threshold.
     """
-    # Word-boundary regexes — plain substring containment incorrectly matched
-    # ``"season 1"`` inside ``"Season 10"`` (and ``s1`` inside ``s10``), which
-    # could route a Season-1 grab to a Season-10 candidate. The ``0?`` makes a
-    # single regex match both ``Season 1`` and ``Season 01`` forms.
-    season_patterns = [
-        re.compile(rf"\bseason\s*0?{season}\b", re.IGNORECASE),
-        re.compile(rf"\bseries\s*0?{season}\b", re.IGNORECASE),
-        re.compile(rf"\bs0?{season}\b", re.IGNORECASE),
-    ]
-    # Catches *any* season marker — used to exclude clearly-numbered seasons
-    # from the season-1 year-only fallback pool, regardless of zero-padding.
-    any_season_marker = re.compile(r"\b(?:s|season|series)\s*0?\d+\b", re.IGNORECASE)
+    season_patterns = _season_patterns(season, episode)
 
     results = [r for r in results if not _foreign_narration(r["name"])]
     results = _described_entries(results)
@@ -250,7 +272,7 @@ def find_season(
     if season == 1:
         without_token = [
             r for r in results
-            if not any_season_marker.search(r["name"])
+            if not _ANY_SEASON_MARKER_RE.search(r["name"])
         ]
         pass2 = _ranked_above(without_token, 0.4)
         if pass2:
@@ -949,15 +971,16 @@ _YEAR_ONLY_MIN_SIMILARITY = 0.4
 # The number closing a catalogue entry's download address. Entries are numbered
 # as they are added, so the highest is the newest.
 _ENTRY_ID_RE = re.compile(r"(\d+)/?$")
-# Any season marker, whichever number it carries.
-_ANY_SEASON_MARKER_RE = re.compile(r"\b(?:s|season|series)\s*0?\d+\b", re.IGNORECASE)
-_FIRST_SEASON_MARKER_RE = re.compile(r"\b(?:s|season|series)\s*0?1\b", re.IGNORECASE)
+# Any season marker, whichever number it carries, an episode's code included.
+_ANY_SEASON_MARKER_RE = re.compile(rf"\b(?:s|season|series)\s*0?\d+{_EPISODE_OF_SEASON}\b", re.IGNORECASE)
+_FIRST_SEASON_MARKER_RE = re.compile(rf"\b(?:s|season|series)\s*0?1{_EPISODE_OF_SEASON}\b", re.IGNORECASE)
 
 
 def _show_similarity(title_lower: str, name: str) -> Optional[float]:
     """How well a catalogue entry's name matches a show's title, whatever
     season it is for; None when it names a different work (a spin-off)."""
     comparable = _BRACKET_TAG_RE.sub(" ", name)
+    comparable = _EPISODE_CODE_RE.sub(" ", comparable)
     comparable = _ANY_SEASON_MARKER_RE.sub(" ", comparable)
     comparable = _RELEASE_PART_RE.sub(" ", comparable).strip().lower()
     if _extra_title_words(title_lower, comparable):
